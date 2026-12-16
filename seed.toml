@@ -1,0 +1,12 @@
+[package]
+name = "seed-editor"
+version = "0.1.0"
+kind = "bin"
+
+[dependencies]
+pty = "../../seed-libs/pty"
+tui_input = "../../seed-libs/tui_input"
+tui_surface = "../../seed-libs/tui_surface"
+tui_core = "../../seed-libs/tui_core"
+tui_test = "../../seed-libs/tui_test"
+vtbuf = "../../seed-libs/vtbuf"

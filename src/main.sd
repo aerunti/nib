@@ -1,0 +1,80 @@
+// seed-editor — nano-like full-screen editor proving the Seed TUI stack.
+// Linux, macOS and Windows use the same source; the pty backend is selected
+// by the compiler's target-import override.
+
+import "editor.sd";
+import "../../../seed-libs/tui_core/src/tui_core.sd";
+
+fn editor_die(ref s: TuiSession, message: string) {
+  let ignored = tui_session_stop(ref s);
+  die(message);
+}
+
+fn main() {
+  let argv = args();
+  let path = "";
+  if len(argv) > 0 { path = get(ref argv, 0); }
+  let text = "";
+  if len(path) > 0 {
+    match try_read_file(path) {
+      Result.Ok(content) => { text = content; }
+      Result.Err(err) => { text = ""; }
+    }
+  }
+
+  let e = editor_new(path, text);
+  let s = tui_session_new();
+  match tui_session_start(ref s) {
+    Result.Ok(v) => {}
+    Result.Err(err) => { die("seed-editor: " + err); }
+  }
+
+  let rows = tui_rows(ref s);
+  let cols = tui_cols(ref s);
+  let surface = surface_new(rows, cols);
+  let running = true;
+  while running {
+    match tui_refresh_size(ref s) {
+      Result.Ok(v) => {}
+      Result.Err(err) => { editor_die(ref s, "seed-editor: " + err); }
+    }
+    let new_rows = tui_rows(ref s);
+    let new_cols = tui_cols(ref s);
+    if new_rows != rows || new_cols != cols {
+      rows = new_rows;
+      cols = new_cols;
+      surface = surface_new(rows, cols);
+    }
+
+    editor_render(ref e, ref surface);
+    match tui_render(ref s, ref surface, editor_cursor_row(ref e),
+                     editor_cursor_col(ref e)) {
+      Result.Ok(v) => {}
+      Result.Err(err) => { editor_die(ref s, "seed-editor: " + err); }
+    }
+
+    let events = List[TuiEvent]();
+    match tui_next_events(ref s, 25, ref events) {
+      Result.Ok(v) => {}
+      Result.Err(err) => { editor_die(ref s, "seed-editor: " + err); }
+    }
+    let i = 0;
+    while i < len(events) {
+      let ev = get(ref events, i);
+      let command = editor_apply(ref e, ev);
+      if command == ED_SAVE {
+        match editor_save(ref e) {
+          Result.Ok(n) => {}
+          Result.Err(err) => { e.message = err; }
+        }
+      }
+      if command == ED_QUIT { running = false; }
+      i = i + 1;
+    }
+  }
+
+  let ignored = tui_session_stop(ref s);
+  if e.dirty {
+    eprint("seed-editor: quitting with unsaved changes\n");
+  }
+}

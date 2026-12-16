@@ -1,0 +1,664 @@
+// editor.sd — nano-like editing model, independent of the terminal.
+// Kept free of I/O and ANSI so it can be tested without a PTY.
+// `ref` to a struct field is not in the subset, so every List[string] edit
+// copies the list into a local, mutates it, and stores it back.
+
+import "../../../seed-libs/tui_input/src/tui_input.sd";
+import "../../../seed-libs/tui_surface/src/tui_surface.sd";
+import "../../../seed-libs/tui_layout/src/tui_layout.sd";
+import "../../../seed-libs/tui_widgets/src/tui_widgets.sd";
+
+pub const ED_NONE = 0;
+pub const ED_QUIT = 1;
+pub const ED_SAVE = 2;
+
+pub struct Editor {
+  path: string;
+  lines: List[string];
+  row: int;
+  col: int;
+  scroll: int;
+  dirty: bool;
+  message: string;
+  quit: bool;
+  help: bool;
+  clip: string;
+  anchor_row: int;
+  anchor_col: int;
+  sel_active: bool;
+}
+
+struct EdRange {
+  sr: int;
+  sc: int;
+  er: int;
+  ec: int;
+}
+
+fn ed_get(lines: List[string], i: int) -> string {
+  return get(ref lines, i);
+}
+
+fn ed_join(lines: List[string]) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(lines) {
+    out = out + ed_get(lines, i);
+    if i + 1 < len(lines) { out = out + "\n"; }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn ed_split(text: string) -> List[string] {
+  let lines = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 10 {
+      push(ref lines, text[start .. i]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(text) { push(ref lines, text[start .. len(text)]); }
+  if len(lines) == 0 { push(ref lines, ""); }
+  return lines;
+}
+
+fn ed_set(ref e: Editor, i: int, text: string) {
+  let lines = e.lines;
+  set(ref lines, i, text);
+  e.lines = lines;
+  e.dirty = true;
+}
+
+fn ed_remove(ref e: Editor, i: int) {
+  let lines = e.lines;
+  let rebuilt = List[string]();
+  let j = 0;
+  while j < len(lines) {
+    if j != i { push(ref rebuilt, ed_get(lines, j)); }
+    j = j + 1;
+  }
+  e.lines = rebuilt;
+}
+
+fn ed_line(ref e: Editor) -> string {
+  let lines = e.lines;
+  return ed_get(lines, e.row);
+}
+
+pub fn editor_new(path: string, text: string) -> Editor {
+  let lines = ed_split(text);
+  return Editor {
+    path: path,
+    lines: lines,
+    row: 0,
+    col: 0,
+    scroll: 0,
+    dirty: false,
+    message: "",
+    quit: false,
+    help: false,
+    clip: "",
+    anchor_row: 0,
+    anchor_col: 0,
+    sel_active: false
+  };
+}
+
+pub fn editor_text(ref e: Editor) -> string {
+  let lines = e.lines;
+  return ed_join(lines);
+}
+
+fn ed_prev_boundary(text: string, at: int) -> int {
+  let i = at;
+  while i > 0 && byte_at(text, i - 1) >= 128 && byte_at(text, i - 1) < 192 {
+    i = i - 1;
+  }
+  if i > 0 { return i - 1; }
+  return 0;
+}
+
+fn ed_next_boundary(text: string, at: int) -> int {
+  let i = at + 1;
+  while i < len(text) && byte_at(text, i) >= 128 && byte_at(text, i) < 192 {
+    i = i + 1;
+  }
+  if i > len(text) { return len(text); }
+  return i;
+}
+
+pub fn editor_clamp(ref e: Editor) {
+  if e.row < 0 { e.row = 0; }
+  if e.row >= len(e.lines) { e.row = len(e.lines) - 1; }
+  let line = ed_line(ref e);
+  if e.col < 0 { e.col = 0; }
+  if e.col > len(line) { e.col = len(line); }
+}
+
+pub fn editor_move(ref e: Editor, code: int) {
+  let line = ed_line(ref e);
+  if code == TUI_UP && e.row > 0 {
+    e.row = e.row - 1;
+    line = ed_line(ref e);
+  }
+  if code == TUI_DOWN && e.row + 1 < len(e.lines) {
+    e.row = e.row + 1;
+    line = ed_line(ref e);
+  }
+  if code == TUI_LEFT {
+    if e.col == 0 && e.row > 0 {
+      e.row = e.row - 1;
+      line = ed_line(ref e);
+      e.col = len(line);
+    } else {
+      e.col = ed_prev_boundary(line, e.col);
+    }
+  }
+  if code == TUI_RIGHT {
+    if e.col >= len(line) && e.row + 1 < len(e.lines) {
+      e.row = e.row + 1;
+      e.col = 0;
+    } else {
+      e.col = ed_next_boundary(line, e.col);
+    }
+  }
+  if code == TUI_HOME { e.col = 0; }
+  if code == TUI_END { e.col = len(line); }
+  editor_clamp(ref e);
+}
+
+fn ed_word_byte(b: int) -> bool {
+  if b >= 48 && b <= 57 { return true; }
+  if b >= 65 && b <= 90 { return true; }
+  if b >= 97 && b <= 122 { return true; }
+  if b == 95 || b >= 128 { return true; }
+  return false;
+}
+
+fn ed_prev_word(line: string, at: int) -> int {
+  let i = at;
+  while i > 0 {
+    let p = ed_prev_boundary(line, i);
+    if ed_word_byte(int(byte_at(line, p))) { break; }
+    i = p;
+  }
+  while i > 0 {
+    let p = ed_prev_boundary(line, i);
+    if !ed_word_byte(int(byte_at(line, p))) { break; }
+    i = p;
+  }
+  return i;
+}
+
+fn ed_next_word(line: string, at: int) -> int {
+  let n = len(line);
+  let i = at;
+  while i < n {
+    if ed_word_byte(int(byte_at(line, i))) { break; }
+    i = ed_next_boundary(line, i);
+  }
+  while i < n {
+    if !ed_word_byte(int(byte_at(line, i))) { break; }
+    i = ed_next_boundary(line, i);
+  }
+  return i;
+}
+
+fn ed_move_word(ref e: Editor, code: int) {
+  let line = ed_line(ref e);
+  if code == TUI_LEFT {
+    let pos = ed_prev_word(line, e.col);
+    if pos == e.col && e.col == 0 && e.row > 0 {
+      e.row = e.row - 1;
+      e.col = len(ed_line(ref e));
+      return;
+    }
+    e.col = pos;
+  }
+  if code == TUI_RIGHT {
+    let pos = ed_next_word(line, e.col);
+    if pos == e.col && e.col == len(line) && e.row + 1 < len(e.lines) {
+      e.row = e.row + 1;
+      e.col = 0;
+      return;
+    }
+    e.col = pos;
+  }
+  editor_clamp(ref e);
+}
+
+fn ed_range(ref e: Editor) -> EdRange {
+  let sr = e.row;
+  let sc = e.col;
+  let er = e.anchor_row;
+  let ec = e.anchor_col;
+  if er < sr || (er == sr && ec < sc) {
+    return EdRange { sr: er, sc: ec, er: sr, ec: sc };
+  }
+  return EdRange { sr: sr, sc: sc, er: er, ec: ec };
+}
+
+fn ed_delete_selection(ref e: Editor) -> bool {
+  if !e.sel_active { return false; }
+  let rng = ed_range(ref e);
+  if rng.sr == rng.er && rng.sc == rng.ec {
+    e.sel_active = false;
+    return false;
+  }
+  let lines = e.lines;
+  let rebuilt = List[string]();
+  let j = 0;
+  while j < rng.sr {
+    push(ref rebuilt, ed_get(lines, j));
+    j = j + 1;
+  }
+  let start_line = ed_get(lines, rng.sr);
+  let end_line = ed_get(lines, rng.er);
+  push(ref rebuilt, start_line[0 .. rng.sc] +
+                    end_line[rng.ec .. len(end_line)]);
+  j = rng.er + 1;
+  while j < len(lines) {
+    push(ref rebuilt, ed_get(lines, j));
+    j = j + 1;
+  }
+  e.lines = rebuilt;
+  e.row = rng.sr;
+  e.col = rng.sc;
+  e.sel_active = false;
+  e.dirty = true;
+  editor_clamp(ref e);
+  return true;
+}
+
+fn ed_copy(ref e: Editor) {
+  if !e.sel_active {
+    e.message = "nothing selected";
+    return;
+  }
+  let rng = ed_range(ref e);
+  if rng.sr == rng.er && rng.sc == rng.ec {
+    e.message = "nothing selected";
+    return;
+  }
+  let out = "";
+  let lines = e.lines;
+  let r = rng.sr;
+  while r <= rng.er {
+    let line = ed_get(lines, r);
+    let a = 0;
+    if r == rng.sr { a = rng.sc; }
+    let b = len(line);
+    if r == rng.er { b = rng.ec; }
+    if b < a { b = a; }
+    out = out + line[a .. b];
+    if r < rng.er { out = out + "\n"; }
+    r = r + 1;
+  }
+  e.clip = out;
+  e.message = "copied " + str(len(out)) + " bytes";
+  e.sel_active = false;
+  editor_clamp(ref e);
+}
+
+fn ed_paste(ref e: Editor, text: string) {
+  if len(text) == 0 {
+    e.message = "clipboard empty";
+    return;
+  }
+  let parts = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 10 {
+      push(ref parts, text[start .. i]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  push(ref parts, text[start .. len(text)]);
+  let line = ed_line(ref e);
+  let before = line[0 .. e.col];
+  let after = line[e.col .. len(line)];
+  if len(parts) == 1 {
+    let piece = get(ref parts, 0);
+    ed_set(ref e, e.row, before + piece + after);
+    e.col = e.col + len(piece);
+    editor_clamp(ref e);
+    return;
+  }
+  let lines = e.lines;
+  let rebuilt = List[string]();
+  let j = 0;
+  while j < e.row {
+    push(ref rebuilt, ed_get(lines, j));
+    j = j + 1;
+  }
+  push(ref rebuilt, before + get(ref parts, 0));
+  let k = 1;
+  while k + 1 < len(parts) {
+    push(ref rebuilt, get(ref parts, k));
+    k = k + 1;
+  }
+  let tail = get(ref parts, len(parts) - 1);
+  push(ref rebuilt, tail + after);
+  j = e.row + 1;
+  while j < len(lines) {
+    push(ref rebuilt, ed_get(lines, j));
+    j = j + 1;
+  }
+  e.lines = rebuilt;
+  e.row = e.row + len(parts) - 1;
+  e.col = len(tail);
+  e.dirty = true;
+  editor_clamp(ref e);
+}
+
+pub fn editor_insert(ref e: Editor, text: string) {
+  if len(text) == 0 { return; }
+  let line = ed_line(ref e);
+  ed_set(ref e, e.row, line[0 .. e.col] + text + line[e.col .. len(line)]);
+  e.col = e.col + len(text);
+  editor_clamp(ref e);
+}
+
+pub fn editor_backspace(ref e: Editor) {
+  let line = ed_line(ref e);
+  if e.col > 0 {
+    let start = ed_prev_boundary(line, e.col);
+    ed_set(ref e, e.row, line[0 .. start] + line[e.col .. len(line)]);
+    e.col = start;
+    return;
+  }
+  if e.row > 0 {
+    let lines = e.lines;
+    let previous = ed_get(lines, e.row - 1);
+    let merged = previous + line;
+    e.col = len(previous);
+    e.row = e.row - 1;
+    ed_set(ref e, e.row, merged);
+    ed_remove(ref e, e.row + 1);
+    editor_clamp(ref e);
+  }
+}
+
+pub fn editor_delete(ref e: Editor) {
+  let line = ed_line(ref e);
+  if e.col < len(line) {
+    let stop = ed_next_boundary(line, e.col);
+    ed_set(ref e, e.row, line[0 .. e.col] + line[stop .. len(line)]);
+    return;
+  }
+  if e.row + 1 < len(e.lines) {
+    let lines = e.lines;
+    let next = ed_get(lines, e.row + 1);
+    ed_set(ref e, e.row, line + next);
+    ed_remove(ref e, e.row + 1);
+    editor_clamp(ref e);
+  }
+}
+
+pub fn editor_newline(ref e: Editor) {
+  let line = ed_line(ref e);
+  let before = line[0 .. e.col];
+  let after = line[e.col .. len(line)];
+  ed_set(ref e, e.row, before);
+  let lines = e.lines;
+  let rebuilt = List[string]();
+  let i = 0;
+  while i <= e.row {
+    push(ref rebuilt, ed_get(lines, i));
+    i = i + 1;
+  }
+  push(ref rebuilt, after);
+  while i < len(lines) {
+    push(ref rebuilt, ed_get(lines, i));
+    i = i + 1;
+  }
+  e.lines = rebuilt;
+  e.row = e.row + 1;
+  e.col = 0;
+  e.dirty = true;
+  editor_clamp(ref e);
+}
+
+pub fn editor_apply(ref e: Editor, ev: TuiEvent) -> int {
+  e.message = "";
+  if ev.kind == TUI_SIGNAL {
+    e.quit = true;
+    e.message = "signal";
+    return ED_QUIT;
+  }
+  if ev.kind == TUI_CTRL {
+    if ev.code == 24 {
+      e.quit = true;
+      return ED_QUIT;
+    }
+    if ev.code == 19 { return ED_SAVE; }
+    if ev.code == 3 { ed_copy(ref e); return ED_NONE; }
+    if ev.code == 22 {
+      let ignored_sel = ed_delete_selection(ref e);
+      ed_paste(ref e, e.clip);
+      return ED_NONE;
+    }
+    if ev.code == 7 {
+      if e.help { e.help = false; } else { e.help = true; }
+      return ED_NONE;
+    }
+    return ED_NONE;
+  }
+  if ev.kind == TUI_KEY {
+    if ev.code == TUI_UP || ev.code == TUI_DOWN || ev.code == TUI_LEFT ||
+       ev.code == TUI_RIGHT || ev.code == TUI_HOME || ev.code == TUI_END {
+      let shift = (ev.mods & TUI_MOD_SHIFT) != 0;
+      let ctrl = (ev.mods & TUI_MOD_CTRL) != 0;
+      if shift {
+        if !e.sel_active {
+          e.sel_active = true;
+          e.anchor_row = e.row;
+          e.anchor_col = e.col;
+        }
+      } else {
+        e.sel_active = false;
+      }
+      if ctrl && (ev.code == TUI_LEFT || ev.code == TUI_RIGHT) {
+        ed_move_word(ref e, ev.code);
+      } else if ctrl && ev.code == TUI_UP {
+        e.row = 0;
+        editor_clamp(ref e);
+      } else if ctrl && ev.code == TUI_DOWN {
+        e.row = len(e.lines) - 1;
+        editor_clamp(ref e);
+      } else if ctrl && ev.code == TUI_HOME {
+        e.row = 0;
+        e.col = 0;
+        editor_clamp(ref e);
+      } else if ctrl && ev.code == TUI_END {
+        e.row = len(e.lines) - 1;
+        editor_move(ref e, TUI_END);
+      } else {
+        editor_move(ref e, ev.code);
+      }
+      return ED_NONE;
+    }
+    if ev.code == TUI_BACKSPACE {
+      if !ed_delete_selection(ref e) { editor_backspace(ref e); }
+      return ED_NONE;
+    }
+    if ev.code == TUI_DELETE {
+      if !ed_delete_selection(ref e) { editor_delete(ref e); }
+      return ED_NONE;
+    }
+    if ev.code == TUI_ENTER {
+      let ignored_sel = ed_delete_selection(ref e);
+      editor_newline(ref e);
+      return ED_NONE;
+    }
+    if len(ev.text) > 0 {
+      let ignored_sel = ed_delete_selection(ref e);
+      editor_insert(ref e, ev.text);
+    }
+  }
+  return ED_NONE;
+}
+
+pub fn editor_save(ref e: Editor) -> Result[int, string] {
+  let lines = e.lines;
+  let text = ed_join(lines);
+  if len(text) > 0 { text = text + "\n"; }
+  write_file(e.path, text);
+  e.dirty = false;
+  e.message = "saved " + e.path;
+  return Result.Ok(len(text));
+}
+
+fn ed_digits(n: int) -> int {
+  let d = 1;
+  let v = n;
+  while v >= 10 {
+    v = v / 10;
+    d = d + 1;
+  }
+  return d;
+}
+
+fn ed_gutter_width(ref e: Editor) -> int {
+  return ed_digits(len(e.lines)) + 1;
+}
+
+pub fn editor_update_scroll(ref e: Editor, visible_rows: int) {
+  if visible_rows < 1 { visible_rows = 1; }
+  if e.row < e.scroll { e.scroll = e.row; }
+  if e.row >= e.scroll + visible_rows {
+    e.scroll = e.row - visible_rows + 1;
+  }
+  if e.scroll < 0 { e.scroll = 0; }
+}
+
+pub fn editor_render(ref e: Editor, ref surface: Surface) {
+  let rows = surface_rows(ref surface);
+  let cols = surface_cols(ref surface);
+  let constraints = List[Constraint]();
+  push(ref constraints, constraint_fixed(1));
+  push(ref constraints, constraint_fill(1));
+  push(ref constraints, constraint_fixed(1));
+  let areas = List[Rect]();
+  let full = rect_new(0, 0, cols, rows);
+  if !layout_constraints_vertical(full, ref constraints, ref areas) {
+    return;
+  }
+  let header = get(ref areas, 0);
+  let body = get(ref areas, 1);
+  let status_area = get(ref areas, 2);
+  editor_update_scroll(ref e, body.h);
+  surface_write(ref surface, header.y, header.x,
+                "seed-editor 0.1", TS_BOLD);
+
+  let has_sel = false;
+  let sel_sr = 0;
+  let sel_sc = 0;
+  let sel_er = 0;
+  let sel_ec = 0;
+  if e.sel_active {
+    let rng = ed_range(ref e);
+    if rng.sr != rng.er || rng.sc != rng.ec {
+      has_sel = true;
+      sel_sr = rng.sr;
+      sel_sc = rng.sc;
+      sel_er = rng.er;
+      sel_ec = rng.ec;
+    }
+  }
+  let lines = e.lines;
+  let digits = ed_digits(len(lines));
+  let r = 0;
+  while r < body.h && r + e.scroll < len(lines) {
+    let ar = r + e.scroll;
+    let line = ed_get(lines, ar);
+    let num = str(ar + 1);
+    let pad = digits - len(num);
+    let label = "";
+    while pad > 0 {
+      label = label + " ";
+      pad = pad - 1;
+    }
+    label = label + num + " ";
+    let x = body.x;
+    x = x + surface_write(ref surface, body.y + r, x, label, TS_DIM);
+    if !has_sel || ar < sel_sr || ar > sel_er {
+      x = x + surface_write(ref surface, body.y + r, x, line, 0);
+    } else {
+      let a = 0;
+      if ar == sel_sr { a = sel_sc; }
+      let b = len(line);
+      if ar == sel_er { b = sel_ec; }
+      if a < 0 { a = 0; }
+      if a > len(line) { a = len(line); }
+      if b < a { b = a; }
+      if b > len(line) { b = len(line); }
+      x = x + surface_write(ref surface, body.y + r, x, line[0 .. a], 0);
+      x = x + surface_write(ref surface, body.y + r, x, line[a .. b],
+                            TS_INVERSE);
+      x = x + surface_write(ref surface, body.y + r, x,
+                            line[b .. len(line)], 0);
+    }
+    while x < body.x + body.w {
+      surface_set(ref surface, body.y + r, x, " ", 0);
+      x = x + 1;
+    }
+    r = r + 1;
+  }
+  let clear_row = r;
+  while clear_row < body.h {
+    let clear_col = 0;
+    while clear_col < body.w {
+      surface_set(ref surface, body.y + clear_row, body.x + clear_col,
+                  " ", 0);
+      clear_col = clear_col + 1;
+    }
+    clear_row = clear_row + 1;
+  }
+
+  let name = e.path;
+  if len(name) == 0 { name = "(new file)"; }
+  let mark = " ";
+  if e.dirty { mark = " *"; }
+  let left = name + mark + "  L" + str(e.row + 1) + ",C" + str(e.col + 1);
+  let right = "Ctrl-S save  Ctrl-X quit  " + e.message;
+  widget_status_bar(ref surface, status_area, left, right, TS_INVERSE);
+
+  if e.help {
+    let help_lines = List[string]();
+    push(ref help_lines, "Ctrl-S save   Ctrl-X quit  Ctrl-G help");
+    push(ref help_lines, "Arrows move   Home/End");
+    push(ref help_lines, "Shift+Arrows select  Ctrl-C copy  Ctrl-V paste");
+    push(ref help_lines, "Ctrl+Arrows word/line  Edit/Enter  Backspace");
+    let width = cols - 4;
+    if width > 52 { width = 52; }
+    let height = body.h - 1;
+    if height > 6 { height = 6; }
+    let box = rect_new((cols - width) / 2, body.y, width, height);
+    widget_help_overlay(ref surface, box, "HELP", ref help_lines, true);
+  }
+}
+
+pub fn editor_cursor_row(ref e: Editor) -> int {
+  return 1 + e.row - e.scroll;
+}
+
+pub fn editor_cursor_col(ref e: Editor) -> int {
+  let line = ed_line(ref e);
+  let i = 0;
+  let n = 0;
+  while i < e.col && i < len(line) {
+    let b = int(byte_at(line, i));
+    let w = 1;
+    if b >= 240 { w = 4; } else if b >= 224 { w = 3; } else if b >= 192 { w = 2; }
+    i = i + w;
+    n = n + 1;
+  }
+  return ed_gutter_width(ref e) + n;
+}

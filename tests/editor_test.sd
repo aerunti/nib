@@ -1,0 +1,144 @@
+import "../src/editor.sd";
+import "../../../seed-libs/tui_test/src/tui_test.sd";
+import "../../../seed-libs/text/src/text.sd";
+import "../../../seed-libs/fs/src/fs.sd";
+
+fn check(ok: bool, msg: string) {
+  if !ok { die("editor test failed: " + msg); }
+}
+
+fn main() {
+  let path = "editor_test_out.txt";
+  let e = editor_new(path, "hello\nworld");
+  check(editor_text(ref e) == "hello\nworld", "initial text");
+
+  check(editor_apply(ref e, test_key("H")) == ED_NONE, "insert command");
+  check(editor_text(ref e) == "Hhello\nworld", "insert at column zero");
+  check(editor_apply(ref e, test_event(TUI_KEY, TUI_DOWN, "")) == ED_NONE,
+        "move down");
+  check(e.row == 1, "cursor moved to second line");
+  check(editor_apply(ref e, test_event(TUI_KEY, TUI_END, "")) == ED_NONE,
+        "move to end");
+  check(editor_apply(ref e, test_event(TUI_KEY, TUI_BACKSPACE, "")) == ED_NONE,
+        "backspace");
+  check(editor_text(ref e) == "Hhello\nworl", "backspace removed last char");
+
+  check(editor_apply(ref e, test_ctrl(19)) == ED_SAVE, "ctrl-s saves");
+  match editor_save(ref e) {
+    Result.Ok(n) => { check(n > 0, "save wrote bytes"); }
+    Result.Err(err) => { die("save failed: " + err); }
+  }
+  check(read_file(path) == "Hhello\nworl\n", "saved file matches");
+  check(!e.dirty, "save clears dirty flag");
+
+  let surface = surface_new(6, 40);
+  editor_render(ref e, ref surface);
+  let frame = surface_ansi(ref surface);
+  let terminal = test_terminal(6, 40);
+  check(test_apply(ref terminal, frame) > 0, "frame consumed");
+  let snap = test_snapshot(ref terminal);
+  check(text_contains(snap, "seed-editor"), "header rendered");
+  check(text_contains(snap, "1 Hhello"), "line number gutter row 1");
+  check(text_contains(snap, "2 worl"), "line number gutter row 2");
+  check(text_contains(snap, "Ctrl-S save"), "status bar rendered");
+  let q = editor_new("", "a\nb");
+  check(editor_cursor_col(ref q) == 2, "cursor column includes gutter");
+
+  check(editor_apply(ref e, test_ctrl(7)) == ED_NONE, "ctrl-g toggles help");
+  editor_render(ref e, ref surface);
+  let help_frame = surface_ansi(ref surface);
+  let help_terminal = test_terminal(6, 40);
+  check(test_apply(ref help_terminal, help_frame) > 0, "help frame consumed");
+  check(text_contains(test_snapshot(ref help_terminal), "HELP"), "help overlay");
+  check(editor_apply(ref e, test_ctrl(7)) == ED_NONE, "ctrl-g closes help");
+
+  check(editor_apply(ref e, test_ctrl(24)) == ED_QUIT, "ctrl-x quits");
+  let u = editor_new("", "abc");
+  check(editor_apply(ref u, test_event(TUI_KEY, TUI_RIGHT, "")) == ED_NONE,
+        "right moves");
+  check(u.col == 1, "column after right");
+  check(editor_apply(ref u, test_key("X")) == ED_NONE, "insert after move");
+  check(editor_text(ref u) == "aXbc", "insert in middle");
+  check(editor_apply(ref u, test_event(TUI_KEY, TUI_LEFT, "")) == ED_NONE,
+        "left moves");
+  check(editor_apply(ref u, test_event(TUI_KEY, TUI_DELETE, "")) == ED_NONE,
+        "delete forward");
+  check(editor_text(ref u) == "abc", "delete removed inserted char");
+  check(editor_apply(ref u, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "enter splits line");
+  check(editor_text(ref u) == "a\nbc", "split at cursor");
+  check(editor_apply(ref u, test_key("é")) == ED_NONE, "utf-8 insert");
+  check(editor_text(ref u) == "a\nébc", "utf-8 text preserved");
+
+  let w = editor_new("", "alpha beta");
+  check(editor_apply(ref w, test_event_mod(TUI_KEY, TUI_RIGHT, "",
+                                           TUI_MOD_CTRL)) == ED_NONE,
+        "ctrl-right moves word");
+  check(w.col == 5, "ctrl-right stops after first word");
+  check(editor_apply(ref w, test_event_mod(TUI_KEY, TUI_LEFT, "",
+                                           TUI_MOD_CTRL)) == ED_NONE,
+        "ctrl-left moves word");
+  check(w.col == 0, "ctrl-left returns to word start");
+  check(editor_apply(ref w, test_event_mod(TUI_KEY, TUI_RIGHT, "",
+                                           TUI_MOD_CTRL | TUI_MOD_SHIFT)) ==
+        ED_NONE, "shift-ctrl-right selects word");
+  check(w.sel_active, "selection active after shift arrow");
+  check(editor_apply(ref w, test_ctrl(3)) == ED_NONE, "ctrl-c copies");
+  check(w.clip == "alpha", "copied word matches");
+  check(editor_apply(ref w, test_ctrl(22)) == ED_NONE, "ctrl-v pastes");
+  check(editor_text(ref w) == "alphaalpha beta", "paste inserted clipboard");
+  check(editor_apply(ref w, test_event_mod(TUI_KEY, TUI_LEFT, "",
+                                           TUI_MOD_SHIFT)) == ED_NONE,
+        "shift-left selects");
+  check(editor_apply(ref w, test_ctrl(3)) == ED_NONE, "copy single char");
+  check(w.clip == "a", "single selected char copied");
+
+  let x = editor_new("", "one\ntwo\nthree");
+  check(editor_apply(ref x, test_event_mod(TUI_KEY, TUI_DOWN, "",
+                                           TUI_MOD_SHIFT)) == ED_NONE,
+        "shift-down selects line");
+  check(editor_apply(ref x, test_event_mod(TUI_KEY, TUI_END, "",
+                                           TUI_MOD_SHIFT)) == ED_NONE,
+        "shift-end extends selection");
+  check(editor_apply(ref x, test_ctrl(3)) == ED_NONE, "copy multiline");
+  check(x.clip == "one\ntwo", "multiline selection copied");
+  check(editor_apply(ref x, test_event_mod(TUI_KEY, TUI_END, "",
+                                           TUI_MOD_CTRL)) == ED_NONE,
+        "ctrl-end jumps to document end");
+  check(x.row == 2 && x.col == 5, "cursor at document end");
+  check(editor_apply(ref x, test_ctrl(22)) == ED_NONE, "paste multiline");
+  check(editor_text(ref x) == "one\ntwo\nthreeone\ntwo",
+        "multiline paste split lines");
+  check(x.row == 3 && x.col == 3, "cursor after multiline paste");
+  check(editor_apply(ref x, test_event_mod(TUI_KEY, TUI_LEFT, "",
+                                           TUI_MOD_CTRL)) == ED_NONE,
+        "ctrl-left on pasted line");
+  check(x.col == 0, "ctrl-left reaches line start");
+
+  let z = editor_new("", "abc\nde");
+  check(editor_apply(ref z, test_event(TUI_KEY, TUI_DOWN, "")) == ED_NONE,
+        "down to second line");
+  check(editor_apply(ref z, test_event(TUI_KEY, TUI_LEFT, "")) == ED_NONE,
+        "left at line start");
+  check(z.row == 0 && z.col == 3, "left wraps to previous line end");
+  check(editor_apply(ref z, test_event(TUI_KEY, TUI_RIGHT, "")) == ED_NONE,
+        "right at line end");
+  check(z.row == 1 && z.col == 0, "right wraps to next line start");
+
+  let y = editor_new("", "hello world");
+  check(editor_apply(ref y, test_event_mod(TUI_KEY, TUI_RIGHT, "",
+                                           TUI_MOD_CTRL | TUI_MOD_SHIFT)) ==
+        ED_NONE, "select first word");
+  check(editor_apply(ref y, test_key("Z")) == ED_NONE,
+        "typing replaces selection");
+  check(editor_text(ref y) == "Z world", "selected word replaced by key");
+  check(editor_apply(ref y, test_event_mod(TUI_KEY, TUI_END, "",
+                                           TUI_MOD_SHIFT)) == ED_NONE,
+        "shift-end selects rest");
+  check(editor_apply(ref y, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "enter replaces selection");
+  check(editor_text(ref y) == "Z\n", "selection replaced with newline");
+
+  let ignored_remove = fs_remove(path);
+  print("ok");
+}
