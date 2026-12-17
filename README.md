@@ -35,9 +35,9 @@ directory (`--link-dir DIR` on Unix; `-LinkDir DIR` on Windows).
   same `NIB_*` environment variables; `irm ... | iex` runs with defaults, so
   download and run `tools/install.ps1` directly to pass flags.
 
-Expected release assets are `nib-linux-x86_64`, `nib-macos-arm64`,
-`nib-macos-x86_64`, `nib-windows-x86_64.exe` and `SHA256SUMS`. No release with
-those assets is published yet (`PRD.md` M4); until then build from source.
+Release `v0.1.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
+`nib-macos-x86_64`, `nib-windows-x86_64.exe` and `SHA256SUMS`; the one-liners
+above install from the latest release.
 
 Offline installer test: `sh tests/install_test.sh` (Linux x86-64).
 

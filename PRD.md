@@ -315,13 +315,13 @@ checks for macOS and Windows.
       or symlink/link-dir, idempotent atomic upgrade.
 - [x] Offline Unix installer tests (`tests/install_test.sh`) on `sh`/`dash`;
       PowerShell test pending a Windows runner.
-- [ ] Publish release artifacts and `SHA256SUMS` for Linux x86-64, macOS
-      arm64/x86-64, Windows x86-64 from the release tooling (assets named
+- [x] Publish release artifacts and `SHA256SUMS` for Linux x86-64, macOS
+      arm64/x86-64, Windows x86-64 (release `v0.1.0`, 2026-12-17; assets named
       `nib-<target>`).
 - [x] README install docs: one-liners per platform, options and asset names;
       raw/release URLs point to `aerunti/nib`.
-- [ ] Publish a release so the one-liners resolve (until then README states the
-      assets are not published yet).
+- [x] Publish `v0.1.0` so the one-liners resolve; macOS/Windows assets are
+      cross-compiled and native gates remain on the M2 roadmap.
 - **Done when:** a fresh user on each platform installs `nib` into a directory
   of choice, can run `nib` from a new shell either through PATH or a link, and
   a corrupted download leaves the previous version intact.
@@ -343,9 +343,10 @@ checks for macOS and Windows.
   Lazy loading and a pure tree model keep it testable without a PTY.
 - **Unsaved-changes prompt** adds a modal input/focus state; it must not leak
   keys into the buffer and needs snapshot tests.
-- **Installer release dependency:** the scripts already point at
-  `aerunti/nib`, but the one-liners fail until the first release publishes the
-  per-target binaries and `SHA256SUMS` (M4).
+- **Installer release assets:** the one-liners install from the latest release
+  tag (`v0.1.0`). New builds must publish all four target binaries and
+  `SHA256SUMS`; macOS and Windows assets are cross-compiled until native M2
+  gates run.
 - **Sidebar implementation:** the PRD specifies the file-tree sidebar and its
   tests, but M1 code is still pending; showcase copy must not present the
   sidebar as shipped until that milestone lands.
