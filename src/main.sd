@@ -1,9 +1,10 @@
-// seed-editor — nano-like full-screen editor proving the Seed TUI stack.
+// nib — nano-like full-screen editor proving the Seed TUI stack.
 // Linux, macOS and Windows use the same source; the pty backend is selected
 // by the compiler's target-import override.
 
 import "editor.sd";
 import "../../../seed-libs/tui_core/src/tui_core.sd";
+import "std.os";
 
 fn editor_die(ref s: TuiSession, message: string) {
   let ignored = tui_session_stop(ref s);
@@ -12,6 +13,12 @@ fn editor_die(ref s: TuiSession, message: string) {
 
 fn main() {
   let argv = args();
+  let do_abort = false;
+  let arg_i = 0;
+  while arg_i < len(argv) {
+    if get(ref argv, arg_i) == "--abort" { do_abort = true; }
+    arg_i = arg_i + 1;
+  }
   let path = "";
   if len(argv) > 0 { path = get(ref argv, 0); }
   let text = "";
@@ -26,17 +33,26 @@ fn main() {
   let s = tui_session_new();
   match tui_session_start(ref s) {
     Result.Ok(v) => {}
-    Result.Err(err) => { die("seed-editor: " + err); }
+    Result.Err(err) => { die("nib: " + err); }
   }
 
   let rows = tui_rows(ref s);
   let cols = tui_cols(ref s);
   let surface = surface_new(rows, cols);
+  if do_abort {
+    let pid = 0;
+    let raised = 0;
+    unsafe {
+      pid = syscall(39, 0, 0, 0, 0, 0, 0);
+      raised = syscall(62, pid, 6, 0, 0, 0, 0);
+    }
+    let ignored_raise = raised;
+  }
   let running = true;
   while running {
     match tui_refresh_size(ref s) {
       Result.Ok(v) => {}
-      Result.Err(err) => { editor_die(ref s, "seed-editor: " + err); }
+      Result.Err(err) => { editor_die(ref s, "nib: " + err); }
     }
     let new_rows = tui_rows(ref s);
     let new_cols = tui_cols(ref s);
@@ -50,13 +66,13 @@ fn main() {
     match tui_render(ref s, ref surface, editor_cursor_row(ref e),
                      editor_cursor_col(ref e)) {
       Result.Ok(v) => {}
-      Result.Err(err) => { editor_die(ref s, "seed-editor: " + err); }
+      Result.Err(err) => { editor_die(ref s, "nib: " + err); }
     }
 
     let events = List[TuiEvent]();
     match tui_next_events(ref s, 25, ref events) {
       Result.Ok(v) => {}
-      Result.Err(err) => { editor_die(ref s, "seed-editor: " + err); }
+      Result.Err(err) => { editor_die(ref s, "nib: " + err); }
     }
     let i = 0;
     while i < len(events) {
@@ -75,6 +91,6 @@ fn main() {
 
   let ignored = tui_session_stop(ref s);
   if e.dirty {
-    eprint("seed-editor: quitting with unsaved changes\n");
+    eprint("nib: quitting with unsaved changes\n");
   }
 }

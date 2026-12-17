@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PTY smoke for seed-editor: real raw mode, input, save, restore.
+"""PTY smoke for nib: real raw mode, input, save, restore.
 
 Usage: pty_test.py <binary>
 The editor is opened on a temporary file containing "hello\\n". The probe
@@ -65,7 +65,7 @@ def render(data, rows, cols):
 
 def main():
     binary = os.path.abspath(sys.argv[1])
-    path = tempfile.mktemp(prefix="seed-editor-", suffix=".txt")
+    path = tempfile.mktemp(prefix="nib-", suffix=".txt")
     with open(path, "wb") as handle:
         handle.write(b"hello\n")
 
@@ -113,7 +113,7 @@ def main():
             print("FAIL: " + message)
             ok = False
 
-    check("seed-editor" in screen[0], "header was not rendered")
+    check("nib" in screen[0], "header was not rendered")
     check("Xhello" in screen[1], "typed text missing from row 1: %r" % screen[1])
     check(b"Xhello\n" == saved, "saved file mismatch: %r" % saved)
     check(b"\x1b[?1049h" in out, "alternate screen was not entered")
@@ -124,6 +124,8 @@ def main():
     os.unlink(path)
     if not sigterm_case(binary):
         ok = False
+    if not abort_case(binary):
+        ok = False
     if not feature_case(binary):
         ok = False
     print("pty_test: ok" if ok else "pty_test: FAILED")
@@ -132,7 +134,7 @@ def main():
 
 def feature_case(binary):
     """Exercise everyday editing keys through a real PTY and check the screen."""
-    path = tempfile.mktemp(prefix="seed-editor-feat-", suffix=".txt")
+    path = tempfile.mktemp(prefix="nib-feat-", suffix=".txt")
     with open(path, "wb") as handle:
         handle.write(b"abcdef\nsecond\n")
     rows, cols = 12, 60
@@ -225,9 +227,59 @@ def feature_case(binary):
     return ok
 
 
+def abort_case(binary):
+    """SIGABRT is caught through signalfd/EVFILT_SIGNAL and restored."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", 12, 60, 0, 0))
+        os.execv(binary, [binary, "--abort"])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 60, 0, 0))
+    out = b""
+
+    def drain(seconds):
+        nonlocal out
+        end = time.time() + seconds
+        while time.time() < end:
+            ready, _, _ = select.select([fd], [], [], 0.1)
+            if not ready:
+                continue
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            out += data
+
+    drain(2.0)
+    status = 0
+    for _ in range(20):
+        done, result = os.waitpid(pid, os.WNOHANG)
+        if done:
+            status = result
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(pid, signal.SIGKILL)
+        _, status = os.waitpid(pid, 0)
+
+    ok = True
+    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+        print("FAIL: SIGABRT did not produce a clean exit: %r" % status)
+        ok = False
+    if b"\x1b[?1049h" not in out or b"\x1b[?1049l" not in out:
+        print("FAIL: alt screen was not restored after SIGABRT")
+        ok = False
+    if b"\x1b[?25l" not in out or b"\x1b[?25h" not in out:
+        print("FAIL: cursor was not restored after SIGABRT")
+        ok = False
+    return ok
+
+
 def sigterm_case(binary):
     """SIGTERM must be observed through signalfd and restore the terminal."""
-    path = tempfile.mktemp(prefix="seed-editor-sig-", suffix=".txt")
+    path = tempfile.mktemp(prefix="nib-sig-", suffix=".txt")
     with open(path, "wb") as handle:
         handle.write(b"keep\n")
     winsize = struct.pack("HHHH", 12, 60, 0, 0)

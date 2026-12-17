@@ -37,7 +37,7 @@ fn main() {
   let terminal = test_terminal(6, 40);
   check(test_apply(ref terminal, frame) > 0, "frame consumed");
   let snap = test_snapshot(ref terminal);
-  check(text_contains(snap, "seed-editor"), "header rendered");
+  check(text_contains(snap, "nib"), "header rendered");
   check(text_contains(snap, "1 Hhello"), "line number gutter row 1");
   check(text_contains(snap, "2 worl"), "line number gutter row 2");
   check(text_contains(snap, "Ctrl-S save"), "status bar rendered");
@@ -69,6 +69,9 @@ fn main() {
   check(editor_text(ref u) == "a\nbc", "split at cursor");
   check(editor_apply(ref u, test_key("é")) == ED_NONE, "utf-8 insert");
   check(editor_text(ref u) == "a\nébc", "utf-8 text preserved");
+  check(editor_apply(ref u, test_event(TUI_PASTE_TEXT, 0, "XY")) == ED_NONE,
+        "paste event");
+  check(editor_text(ref u) == "a\néXYbc", "pasted text inserted");
 
   let w = editor_new("", "alpha beta");
   check(editor_apply(ref w, test_event_mod(TUI_KEY, TUI_RIGHT, "",

@@ -427,6 +427,14 @@ pub fn editor_newline(ref e: Editor) {
 
 pub fn editor_apply(ref e: Editor, ev: TuiEvent) -> int {
   e.message = "";
+  if ev.kind == TUI_PASTE_TEXT {
+    editor_insert(ref e, ev.text);
+    return ED_NONE;
+  }
+  if ev.kind == TUI_PASTE_START || ev.kind == TUI_PASTE_END ||
+     ev.kind == TUI_MOUSE {
+    return ED_NONE;
+  }
   if ev.kind == TUI_SIGNAL {
     e.quit = true;
     e.message = "signal";
@@ -555,7 +563,7 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
   let status_area = get(ref areas, 2);
   editor_update_scroll(ref e, body.h);
   surface_write(ref surface, header.y, header.x,
-                "seed-editor 0.1", TS_BOLD);
+                "nib 0.1", TS_BOLD);
 
   let has_sel = false;
   let sel_sr = 0;

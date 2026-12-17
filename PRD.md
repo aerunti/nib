@@ -1,0 +1,375 @@
+# nib — Product Requirements Document
+
+**Status:** draft, 2026-12-17  
+**Name:** `nib` (product, binary, repository and package; renamed from
+`seed-editor` on 2026-12-17).  
+**One line:** a small, cross-platform terminal text editor for people who would
+reach for nano: instant to open, keyboard-first, no configuration, and the same
+on Linux, macOS and Windows.
+
+## 1. Problem and positioning
+
+`nano` is the default "just edit a file" editor on many Unix-like systems, but it
+is POSIX-centric, unevenly packaged on Windows, and has no built-in file
+browser. Editors that do have a file tree (vim/emacs/helix/micro and GUI editors)
+ask for modes, config, plugins or a larger install than a small rescue editor
+should need.
+
+`nib` is an alternative to nano, not a clone:
+
+- open a file, type, save, quit, with the keys visible on screen;
+- one built-in navigation feature: a left sidebar that browses the operating
+  system's folders and files and opens them without leaving the editor;
+- one binary per target, no runtime, no config file, no plugin system;
+- identical behaviour across Linux x86-64, macOS arm64/x86-64 and Windows
+  x86-64, including terminal restore and line-ending fidelity.
+
+It is also the real consumer of the Seed TUI stack (`tui_core`, `tui_input`,
+`tui_surface`, `tui_layout`, `tui_widgets`, `pty`, `vtbuf`), so every feature
+here must stay usable from ordinary Seed code.
+
+## 2. Goals
+
+1. A user who knows nano can edit and save a file in under a minute without
+   reading documentation.
+2. The sidebar makes opening a nearby file a keyboard-only action and can be
+   toggled without disturbing the buffer or the cursor.
+3. The same keys, layout and file semantics work on Linux, macOS and Windows;
+   the terminal is restored on every exit path, including errors and signals.
+4. Shipping is self-service: prebuilt per-target binaries, checksum-verified
+   installer scripts, and no toolchain requirement on the user's machine.
+
+## 3. Non-goals (v1)
+
+- No modal editing, LSP, syntax highlighting, git integration, tabs, split
+  panes, multi-cursor or plugin/config system.
+- No sidebar file mutations (create, rename, delete, drag-and-drop) in v1; the
+  sidebar navigates and opens. Those are a later milestone with confirmation
+  UX.
+- No background filesystem watcher: directory listings refresh on expand/open.
+- No network access, package manager or self-update inside the editor.
+- No new Seed language features unless a real editor requirement cannot be met
+  with the existing `seed-libs` surface.
+
+## 4. Users and principles
+
+- People on SSH sessions, servers, containers and rescue shells who want a
+  visible-keys editor.
+- Developers on Windows who want the same tiny editor they use on Linux/macOS.
+- Contribution rule: every new key or widget must be reachable from the status
+  bar or help overlay, and the help overlay is the source of truth for keys.
+
+## 5. Functional requirements
+
+### 5.1 Launch and exit
+
+- `nib [PATH]`:
+  - existing file → open it in the buffer; sidebar root starts at its parent
+    directory;
+  - existing directory → empty unnamed buffer, sidebar root at that directory
+    and focused;
+  - missing path → empty buffer that will be created at that path on first
+    save; sidebar root at its parent directory (or cwd if the parent does not
+    exist yet);
+  - no argument → empty unnamed buffer, sidebar root at the current working
+    directory.
+- `nib --help` prints the key map and exits 0; `nib --version` prints the
+  version and exits 0.
+- A non-TTY stdin/stdout fails with a clear message instead of corrupting the
+  terminal.
+- Quitting with unsaved changes must prompt `Save / Discard / Cancel` rather
+  than discarding silently. `Ctrl-X` on a clean buffer exits immediately.
+- Saving an unnamed buffer (`Ctrl-S`) prompts for a path, resolved relative to
+  the sidebar root or cwd. Existing paths in the prompt require explicit
+  overwrite confirmation.
+
+### 5.2 Editing baseline (already present, must not regress)
+
+- Insert printable text; Enter splits; Backspace/Delete remove; arrows, Home,
+  End move; `Ctrl+Left/Right` by word; `Ctrl+Up/Down` first/last line;
+  `Ctrl+Home/End` document start/end.
+- Shift+movement selects; `Ctrl-C` copies selection to the internal clipboard;
+  `Ctrl-V` pastes (multi-line aware); editing replaces a selection.
+- Line-number gutter, header with name, status bar with path, dirty `*`,
+  cursor position and key hints, `Ctrl-G` help overlay, `Ctrl-S` save, `Ctrl-X`
+  quit.
+- Save preserves the file's line-ending style (LF or CRLF) and whether it
+  ended with a trailing newline; no whole-file rewrite just to normalize line
+  endings. New files default to LF.
+- Terminal size changes re-layout on the next frame without artifacts.
+- UTF-8: cursor movement and deletion stay on scalar boundaries; one column per
+  scalar until width tables are added (documented limit).
+
+### 5.3 Sidebar: filesystem tree
+
+**Purpose:** navigate folders and files of the operating system and open a
+file into the editor, without leaving the terminal.
+
+**Visibility and focus**
+
+- `Ctrl-T` toggles the sidebar. Showing it gives it focus; hiding it returns
+  focus to the editor. Buffer, cursor, selection, scroll and dirty state are
+  untouched by toggling.
+- While the sidebar is visible, `Esc` moves focus from the sidebar to the
+  editor (sidebar stays open); `Esc` in the editor with an overlay closed
+  returns focus to the sidebar. A footer/status hint always shows which pane
+  has focus.
+- Opening a file from the sidebar (`Enter` on a file) loads it into the buffer,
+  keeps the sidebar open and returns focus to the editor. If the current buffer
+  is dirty, the same `Save / Discard / Cancel` guard from §5.1 applies before
+  the buffer is replaced.
+- `Ctrl-T` and `Esc` are handled only when no modal prompt/overlay is active.
+
+**Tree model**
+
+- The sidebar shows one root directory at a time plus descendants the user has
+  expanded. It never scans recursively in the background.
+- Entries are read lazily when a directory is expanded (root on sidebar open);
+  directories are listed before regular files, then bytewise alphabetical by
+  name. `.` and `..` are not listed. Dotfiles are shown like any other entry.
+- Directories expand/collapse with `Right`/`Enter` and `Left`, or collapse and
+  move to the parent with `Left` on an already-collapsed directory. A collapsed
+  node hides its children; expansion state and selection survive toggling the
+  sidebar.
+- Ascending above the root reloads the tree with the parent directory as the
+  new root (`Left` on a top-level collapsed entry, or a dedicated first
+  `..` row); this continues to the filesystem root, or to the current drive
+  root on Windows. Changing drives on Windows is deferred to a later milestone.
+- One column per visible row: tree indent, expansion marker for directories,
+  entry name; the open file is highlighted and marked with `*` when the buffer
+  is dirty. Names are clipped to the pane width without wrapping.
+- `Up`/`Down` move the selection, `Home`/`End` first/last visible row,
+  `PageUp`/`PageDown` move by a page when the parser supplies them. The
+  selected row is always kept in view with a per-pane scroll offset.
+- Only directories and regular files are opened. `Enter` on a file whose read
+  fails, or on an unreadable directory, reports the error in the status/message
+  area and leaves buffer and tree state unchanged. Broken entries never crash
+  the editor.
+- The tree is rebuilt from `fs_list`/`stat` on expand or root change; there is
+  no watcher and no persistent cache across runs.
+
+**Layout and small terminals**
+
+- Wide layout: sidebar occupies the left side of the body (below the header,
+  above the status bar) with width `clamp(cols / 4, 20, 32)` plus a one-column
+  separator; the editor gets the remaining columns. Sidebar and editor share
+  the same body height.
+- Narrow layout (`cols < 60`): the sidebar replaces the body full-width while
+  open; hiding it restores the editor. The buffer remains intact.
+- Sidebar header shows the current root path, clipped from the left if needed,
+  and the status bar shows sidebar-specific key hints while it has focus.
+  The help overlay (`Ctrl-G`) documents `Ctrl-T`, the tree keys and `Esc`.
+
+### 5.4 Key map (v1 additions in bold)
+
+| Key | Action |
+|---|---|
+| `Ctrl-S` | Save (prompt for path when unnamed) |
+| `Ctrl-X` | Quit (confirm when dirty) |
+| `Ctrl-G` | Toggle help overlay |
+| `Ctrl-C` / `Ctrl-V` | Copy selection / paste internal clipboard |
+| **`Ctrl-T`** | **Show/hide sidebar; focus follows visibility** |
+| **`Esc`** | **Switch focus between visible sidebar and editor** |
+| **Arrows / Enter / Left** | **Move, expand/collapse, open file in sidebar** |
+| **Home / End / PageUp / PageDown** | **First/last visible row; page in sidebar** |
+
+`Ctrl-T` is chosen because it is free in the current editor, survives every
+terminal without function-key sequences, and is easy to press one-handed.
+Existing editing keys keep their meaning while the editor has focus.
+
+### 5.5 Platforms
+
+| Target | Role | Required evidence |
+|---|---|---|
+| Linux x86-64 | Reference | PTY smoke + sidebar/editor tests green locally |
+| macOS arm64 / x86-64 | Supported | Native macmini/MacBook PTY run of the same smoke |
+| Windows x86-64 | Supported (console with VT/ConPTY) | Native Windows/ConPTY run; console-without-VT limit documented |
+
+Each target must cross-compile from the same source with no platform `if` in
+editor/tree logic; path joining and listing go through `fs` helpers (`/` is
+accepted on Windows too). Only the existing `pty` backend differs per target.
+
+### 5.6 Non-functional requirements
+
+- Single-threaded event loop; no allocation per idle tick; memory scales with
+  the open buffer and visible/expanded tree entries.
+- No startup config read; first frame is drawn as soon as the terminal size is
+  known.
+- Every new widget/router state is covered by `tui_test` snapshots or
+  `editor_test` assertions without a PTY; PTY/ConPTY smokes cover toggle,
+  open-file and terminal-restore paths.
+- No new `seed-libs` dependency unless it replaces something the editor already
+  vendors; TUI packages stay generic widgets and never learn editor-specific
+  keys.
+
+## 6. Distribution and installation
+
+- Release artifacts are bare prebuilt native binaries named
+  `nib-linux-x86_64`, `nib-macos-arm64`, `nib-macos-x86_64` and
+  `nib-windows-x86_64.exe`, plus `SHA256SUMS` and release notes. The release
+  tag carries the version (`v<version>`); the installer itself needs no
+  extraction step. Building from source stays supported through Seed's
+  toolchain, but is never required to install.
+- Installer UX follows the rustup.rs model: one pasted command per platform,
+  no toolchain and no Rust dependency. The reference is the rustup website's
+  "install with one command" pattern:
+  `curl --proto '=https' --tlsv1.2 -sSf <install.sh> | sh` for Unix and
+  `irm <install.ps1> | iex` for Windows PowerShell. A downloadable script can
+  also be run directly with options. The script downloads the binary and
+  `SHA256SUMS`, verifies the checksum, copies to a directory, and makes `nib`
+  reachable either by editing `PATH` or by creating a symlink in a directory
+  already on `PATH`.
+- Unix [`tools/install.sh`](tools/install.sh) (POSIX `sh`, `curl` and
+  `sha256sum`/`shasum`):
+  - default install directory `${NIB_INSTALL_DIR:-$HOME/.local/bin}`,
+    overridable with `--dir DIR`;
+  - `NIB_VERSION` selects the release tag (default latest);
+    `NIB_BASE_URL` overrides the release base URL for mirrors/tests;
+  - idempotent upgrade in place; the new file is staged next to the target and
+    renamed over it, so a failed download or checksum leaves the previous
+    binary intact;
+  - if the install directory is not on `PATH`, appends
+    `export PATH="<dir>:$PATH"  # added by nib` once to existing shell profiles
+    (`.profile`, `.bash_profile`, `.bashrc`, `.zshrc`, `.zprofile`; creates
+    `.profile` when none exist) — skipped with `--no-modify-path`;
+  - when `--link-dir DIR` / `NIB_LINK_DIR` is given, creates the symlink
+    `DIR/nib -> <install_dir>/nib` instead of editing profiles; `DIR` must
+    already exist, and an unrelated existing entry is replaced only with
+    `--force`; warns if `DIR` is not on `PATH`.
+- Windows [`tools/install.ps1`](tools/install.ps1) (PowerShell 7, also valid
+  for `irm ... | iex` with defaults; options `-InstallDir`, `-LinkDir`,
+  `-NoModifyPath`, `-Force` or the `NIB_*` environment variables):
+  - default install directory `%LOCALAPPDATA%\nib\bin`;
+  - verifies the SHA-256, stages the binary next to the target and replaces it
+    via `File.Replace`/`Move`;
+  - with `-LinkDir DIR`, creates `DIR\nib.exe` as a symlink to the installed
+    binary (requires Developer Mode or an elevated shell; clear error if not),
+    replacing an unrelated entry only with `-Force`; otherwise adds the
+    install directory to the user `PATH` via
+    `[Environment]::SetEnvironmentVariable` unless `-NoModifyPath` is passed;
+  - rejects non-x86-64 architectures clearly, since only Windows x86-64 is a
+    published target.
+- Installer scripts are covered offline by
+  [`tests/install_test.sh`](tests/install_test.sh) against `file://` releases:
+  default profile update and idempotence, custom dir, no-modify-path, symlink
+  mode and conflict/force handling, checksum mismatch preserving the previous
+  binary, and leftover temp-file checks. The PowerShell script needs a
+  dry-run/mock-download test on a Windows runner.
+
+## 7. Roadmap
+
+### M0 — Baseline (already in tree)
+
+Nano-like editor over the Seed TUI stack: editing, selection, internal
+clipboard, gutter, status bar, help overlay, save, PTY tests, cross-compile
+checks for macOS and Windows.
+
+### M1 — `nib` rename + sidebar MVP
+
+- [x] Rename product/binary strings, build paths, tests, package metadata and
+      repository/paths from `seed-editor` to `nib` (2026-12-17).
+- [ ] Tree model independent of the terminal: root/expand/collapse/selection/
+      scroll, lazy `fs_list` + `stat` classification, sorted directories-first,
+      ascending to parent root, unreadable/broken-entry errors.
+- [ ] Sidebar rendering/layout below header and above status bar, separator,
+      root header, current-file highlight, `*` dirty marker, narrow full-width
+      mode, focus indicator and sidebar key hints.
+- [ ] `Ctrl-T` toggle, focus handoff (`Esc`, Enter on file), buffer/cursor/
+      selection untouched by toggling; help overlay and status keys updated.
+- [ ] Manual `nib_DIR` browsing, `--help`, `--version`, non-TTY guard.
+- [ ] Tests: tree model unit tests with temp fixtures, layout/snapshot tests
+      for wide+narrow+scroll, Linux PTY smoke covering toggle/open/save/exit.
+- **Done when:** a user can launch `nib` in a directory, toggle the sidebar,
+  expand folders, open a file, edit and save it with the same keys on Linux,
+  and the tree model/snapshots pass without a PTY.
+
+### M2 — Safe editing and cross-platform parity
+
+- [ ] Unsaved-changes prompt (`Save / Discard / Cancel`) on quit and on opening
+      another file from the sidebar; unnamed-buffer save path prompt with
+      overwrite confirmation.
+- [ ] Line-ending and trailing-newline fidelity; binary/file-read diagnostics.
+- [ ] Native macOS PTY gate and Windows ConPTY gate for sidebar + editor;
+      document console-without-VT behaviour; Windows path/root edge cases
+      (drive root, UNC display) tested.
+- [ ] Terminal restoration on all signal/error paths verified on each target.
+- **Done when:** the same sidebar/edit/save smoke passes natively on Linux,
+  macOS and Windows, and dirty/open guards behave identically.
+
+### M3 — Nano-table-stakes editing
+
+- [ ] Undo/redo (`Ctrl-Z`/`Ctrl-Y`) with a bounded history; selection/cursor
+      restore.
+- [ ] Incremental search (`Ctrl-W` or agreed key) with next/previous and
+      cancel; status hint.
+- [ ] Save-as / open path prompt reuse from M2.
+- [ ] Optional: mouse click to focus sidebar/select rows and double-click to
+      open, only if it stays small and works on all three terminals.
+- **Done when:** the key map is complete in the help overlay and covered by
+  deterministic tests; no feature needs config files.
+
+### M4 — Installer and releases
+
+- [x] `tools/install.sh` and `tools/install.ps1` implementing §6 for raw
+      per-target binaries: download, checksum, copy, default dir, PATH update
+      or symlink/link-dir, idempotent atomic upgrade.
+- [x] Offline Unix installer tests (`tests/install_test.sh`) on `sh`/`dash`;
+      PowerShell test pending a Windows runner.
+- [ ] Publish release artifacts and `SHA256SUMS` for Linux x86-64, macOS
+      arm64/x86-64, Windows x86-64 from the release tooling (assets named
+      `nib-<target>`).
+- [x] README install docs: one-liners per platform, options and asset names;
+      raw/release URLs point to `aerunti/nib`.
+- [ ] Publish a release so the one-liners resolve (until then README states the
+      assets are not published yet).
+- **Done when:** a fresh user on each platform installs `nib` into a directory
+  of choice, can run `nib` from a new shell either through PATH or a link, and
+  a corrupted download leaves the previous version intact.
+
+### M5 — Later / not committed
+
+- Sidebar file operations (new file/folder, rename, delete with confirmation),
+  drive/root picker on Windows, file-watcher refresh, per-directory expansion
+  memory across runs, syntax highlighting, config file. Each needs a real
+  consumer and its own scope; none block M1–M4.
+
+## 8. Risks and open questions
+
+- **`Ctrl-T` vs nano muscle memory:** nano uses many Ctrl bindings; `Ctrl-T` is
+  free here today. Revisit only if user testing shows real conflict, and update
+  help/status in the same change.
+- **Sidebar breadth:** full OS navigation (parent roots, Windows drives,
+  unreadable dirs, large directories) is the largest source of edge cases.
+  Lazy loading and a pure tree model keep it testable without a PTY.
+- **Unsaved-changes prompt** adds a modal input/focus state; it must not leak
+  keys into the buffer and needs snapshot tests.
+- **Installer release dependency:** the scripts already point at
+  `aerunti/nib`, but the one-liners fail until the first release publishes the
+  per-target binaries and `SHA256SUMS` (M4).
+- **Sidebar implementation:** the PRD specifies the file-tree sidebar and its
+  tests, but M1 code is still pending; showcase copy must not present the
+  sidebar as shipped until that milestone lands.
+
+## 9. Acceptance scenarios
+
+1. `nib notes.md` opens the buffer, sidebar hidden; `Ctrl-T` shows the sidebar
+   focused on the parent directory with `notes.md` highlighted; toggling again
+   returns focus to the editor at the same row/column, selection intact.
+2. In the sidebar, arrows move the selection, `Right`/`Enter` expand a folder,
+   `Left` collapses or ascends, and expanding a directory with many entries
+   keeps the selection visible via scrolling.
+3. `Enter` on another file opens it, keeps the sidebar visible and focuses the
+   editor; with unsaved changes, the editor asks `Save / Discard / Cancel`
+   before replacing the buffer.
+4. `Esc` switches focus between sidebar and editor without closing the sidebar;
+   the status bar shows the focused pane's keys; `Ctrl-G` lists them.
+5. On a 40-column terminal, opening the sidebar shows the tree full-body;
+   hiding it restores the editor; resizing wider splits the body again without
+   losing buffer, cursor or tree selection.
+6. An unreadable directory or missing file reports an error in the status area
+   and leaves buffer/tree usable.
+7. Saving a CRLF file on Windows keeps CRLF and the original trailing-newline
+   state; exiting with dirty changes prompts instead of discarding.
+8. `install.sh --link-dir ~/.local/bin` (or the PowerShell `-LinkDir`
+   equivalent) makes `nib --version` work from a fresh shell; a checksum
+   mismatch aborts without replacing the previous binary.
