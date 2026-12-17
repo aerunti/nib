@@ -128,6 +128,8 @@ def main():
         ok = False
     if not feature_case(binary):
         ok = False
+    if not sidebar_case(binary):
+        ok = False
     print("pty_test: ok" if ok else "pty_test: FAILED")
     sys.exit(0 if ok else 1)
 
@@ -333,6 +335,86 @@ def sigterm_case(binary):
         print("FAIL: file changed during SIGTERM")
         ok = False
     os.unlink(path)
+    return ok
+
+
+def sidebar_case(binary):
+    """Ctrl-T sidebar: expand a folder, open a nested file, hide and quit."""
+    root = tempfile.mkdtemp(prefix="nib-tree-")
+    os.mkdir(os.path.join(root, "sub"))
+    for rel, data in (("a.txt", b"A"), ("b.txt", b"B"),
+                      (os.path.join("sub", "c.txt"), b"C")):
+        with open(os.path.join(root, rel), "wb") as handle:
+            handle.write(data)
+    path = os.path.join(root, "a.txt")
+    rows, cols = 12, 60
+    winsize = struct.pack("HHHH", rows, cols, 0, 0)
+    pid, fd = pty.fork()
+    if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, winsize)
+        os.execv(binary, [binary, path])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+    out = b""
+
+    def drain(seconds):
+        nonlocal out
+        end = time.time() + seconds
+        while time.time() < end:
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            out += data
+
+    def send(data):
+        os.write(fd, data)
+        drain(0.2)
+
+    def lines():
+        return [line.rstrip() for line in render(out, rows, cols)]
+
+    drain(0.6)
+    ok = True
+
+    def check(condition, message):
+        nonlocal ok
+        if not condition:
+            print("FAIL: " + message)
+            ok = False
+
+    send(b"\x14")  # Ctrl-T show sidebar
+    screen = lines()
+    check(any("Explorer" in line for line in screen), "sidebar status missing")
+    check(any("> sub" in line for line in screen), "tree root missing")
+    send(b"\x1b[A")  # Up: sub is selected
+    send(b"\x1b[C")  # Right: expand sub
+    screen = lines()
+    check(any("v sub" in line for line in screen), "expanded folder marker missing")
+    send(b"\x1b[B")  # Down: c.txt
+    screen = lines()
+    check(any("c.txt" in line for line in screen), "nested file row missing")
+    send(b"\r")  # Enter: open c.txt
+    screen = lines()
+    check(any("1 C" in line for line in screen), "opened file not rendered")
+    check("C" in open(os.path.join(root, "sub", "c.txt")).read(), "tree file changed")
+    send(b"\x14")  # Ctrl-T hide sidebar
+    screen = lines()
+    check("1 C" in screen[1], "editor did not take full width: %r" % screen[1])
+    send(b"\x18")  # Ctrl-X quit clean
+    drain(0.6)
+    _, status = os.waitpid(pid, 0)
+    check(not os.WIFSIGNALED(status), "sidebar run killed by signal")
+    check(b"\x1b[?1049l" in out, "sidebar run did not restore terminal")
+
+    for rel in (("a.txt",), ("b.txt",), ("sub", "c.txt")):
+        os.unlink(os.path.join(root, *rel))
+    os.rmdir(os.path.join(root, "sub"))
+    os.rmdir(root)
     return ok
 
 

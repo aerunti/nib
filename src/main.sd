@@ -4,6 +4,7 @@
 
 import "editor.sd";
 import "../../../seed-libs/tui_core/src/tui_core.sd";
+import "../../../seed-libs/fs/src/fs.sd";
 import "std.os";
 
 fn editor_die(ref s: TuiSession, message: string) {
@@ -11,18 +12,46 @@ fn editor_die(ref s: TuiSession, message: string) {
   die(message);
 }
 
+fn nib_abs_path(p: string) -> string {
+  if len(p) == 0 { return p; }
+  if byte_at(p, 0) == 47 { return p; }
+  if len(p) >= 2 && byte_at(p, 1) == 58 { return p; }
+  return fs_join(cwd(), p);
+}
+
+fn nib_usage() {
+  print("nib 0.2.0 — small nano-like terminal editor");
+  print("");
+  print("Usage: nib [--help] [--version] [FILE|DIR]");
+  print("");
+  print("Ctrl-S save   Ctrl-O save as   Ctrl-W search   Ctrl-R replace");
+  print("Ctrl-Z undo   Ctrl-Y redo       Ctrl-T sidebar  Ctrl-G help");
+  print("Ctrl-C copy   Ctrl-V paste      Ctrl-X quit");
+  print("Arrows/Home/End move; Shift+move selects; sidebar Enter opens.");
+}
+
 fn main() {
   let argv = args();
   let do_abort = false;
+  let do_help = false;
+  let do_version = false;
+  let path = "";
   let arg_i = 0;
   while arg_i < len(argv) {
-    if get(ref argv, arg_i) == "--abort" { do_abort = true; }
+    let a = get(ref argv, arg_i);
+    if a == "--abort" { do_abort = true; }
+    else if a == "--help" || a == "-h" { do_help = true; }
+    else if a == "--version" { do_version = true; }
+    else if len(path) == 0 { path = a; }
     arg_i = arg_i + 1;
   }
-  let path = "";
-  if len(argv) > 0 { path = get(ref argv, 0); }
+  if do_help { nib_usage(); return; }
+  if do_version { print("nib 0.2.0"); return; }
+  if isatty(0) != 1 { die("nib: stdin is not a terminal"); }
+  let is_dir = false;
+  if len(path) > 0 && fs_is_dir(path) { is_dir = true; }
   let text = "";
-  if len(path) > 0 {
+  if len(path) > 0 && !is_dir {
     match try_read_file(path) {
       Result.Ok(content) => { text = content; }
       Result.Err(err) => { text = ""; }
@@ -30,6 +59,12 @@ fn main() {
   }
 
   let e = editor_new(path, text);
+  if is_dir {
+    e = editor_new("", "");
+    e.side_root = path;
+  }
+  e.side_root = nib_abs_path(e.side_root);
+  if is_dir { editor_sidebar_start(ref e); }
   let s = tui_session_new();
   match tui_session_start(ref s) {
     Result.Ok(v) => {}

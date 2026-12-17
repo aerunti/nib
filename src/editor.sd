@@ -7,10 +7,22 @@ import "../../../seed-libs/tui_input/src/tui_input.sd";
 import "../../../seed-libs/tui_surface/src/tui_surface.sd";
 import "../../../seed-libs/tui_layout/src/tui_layout.sd";
 import "../../../seed-libs/tui_widgets/src/tui_widgets.sd";
+import "../../../seed-libs/fs/src/fs.sd";
 
 pub const ED_NONE = 0;
 pub const ED_QUIT = 1;
 pub const ED_SAVE = 2;
+
+pub const P_NONE = 0;
+pub const P_SAVE_AS = 1;
+pub const P_SEARCH = 2;
+pub const P_REPLACE_FIND = 3;
+pub const P_REPLACE_WITH = 4;
+pub const P_CONFIRM_QUIT = 5;
+pub const P_CONFIRM_OPEN = 6;
+pub const P_CONFIRM_OVERWRITE = 7;
+
+const ED_HISTORY_MAX = 100;
 
 pub struct Editor {
   path: string;
@@ -26,6 +38,33 @@ pub struct Editor {
   anchor_row: int;
   anchor_col: int;
   sel_active: bool;
+  side_show: bool;
+  side_focus: bool;
+  side_root: string;
+  side_sel: int;
+  side_scroll: int;
+  side_paths: List[string];
+  side_names: List[string];
+  side_depths: List[int];
+  side_dirs: List[int];
+  side_open: List[int];
+  side_expanded: List[string];
+  prompt_kind: int;
+  prompt_text: string;
+  prompt_query: string;
+  prompt_target: string;
+  after_prompt: int;
+  pending_open: string;
+  search_last: string;
+  replace_last: string;
+  undo_text: List[string];
+  undo_row: List[int];
+  undo_col: List[int];
+  redo_text: List[string];
+  redo_row: List[int];
+  redo_col: List[int];
+  view_rows: int;
+  view_cols: int;
 }
 
 struct EdRange {
@@ -91,6 +130,8 @@ fn ed_line(ref e: Editor) -> string {
 
 pub fn editor_new(path: string, text: string) -> Editor {
   let lines = ed_split(text);
+  let side_root = fs_parent(path);
+  if len(side_root) == 0 { side_root = "."; }
   return Editor {
     path: path,
     lines: lines,
@@ -104,7 +145,34 @@ pub fn editor_new(path: string, text: string) -> Editor {
     clip: "",
     anchor_row: 0,
     anchor_col: 0,
-    sel_active: false
+    sel_active: false,
+    side_show: false,
+    side_focus: false,
+    side_root: side_root,
+    side_sel: 0,
+    side_scroll: 0,
+    side_paths: List[string](),
+    side_names: List[string](),
+    side_depths: List[int](),
+    side_dirs: List[int](),
+    side_open: List[int](),
+    side_expanded: List[string](),
+    prompt_kind: P_NONE,
+    prompt_text: "",
+    prompt_query: "",
+    prompt_target: "",
+    after_prompt: 0,
+    pending_open: "",
+    search_last: "",
+    replace_last: "",
+    undo_text: List[string](),
+    undo_row: List[int](),
+    undo_col: List[int](),
+    redo_text: List[string](),
+    redo_row: List[int](),
+    redo_col: List[int](),
+    view_rows: 24,
+    view_cols: 80
   };
 }
 
@@ -425,9 +493,837 @@ pub fn editor_newline(ref e: Editor) {
   editor_clamp(ref e);
 }
 
+// ---------- history (undo/redo) ----------
+fn ed_drop_first_str(items: List[string]) -> List[string] {
+  let out = List[string]();
+  let i = 1;
+  while i < len(items) { push(ref out, items[i]); i = i + 1; }
+  return out;
+}
+
+fn ed_drop_last_str(items: List[string]) -> List[string] {
+  let out = List[string]();
+  let i = 0;
+  while i + 1 < len(items) { push(ref out, items[i]); i = i + 1; }
+  return out;
+}
+
+fn ed_drop_first_int(items: List[int]) -> List[int] {
+  let out = List[int]();
+  let i = 1;
+  while i < len(items) { push(ref out, items[i]); i = i + 1; }
+  return out;
+}
+
+fn ed_drop_last_int(items: List[int]) -> List[int] {
+  let out = List[int]();
+  let i = 0;
+  while i + 1 < len(items) { push(ref out, items[i]); i = i + 1; }
+  return out;
+}
+
+fn ed_clear_redo(ref e: Editor) {
+  let a = List[string]();
+  let b = List[int]();
+  let c = List[int]();
+  e.redo_text = a;
+  e.redo_row = b;
+  e.redo_col = c;
+}
+
+fn ed_reset_history(ref e: Editor) {
+  let a = List[string]();
+  let b = List[int]();
+  let c = List[int]();
+  e.undo_text = a;
+  e.undo_row = b;
+  e.undo_col = c;
+  ed_clear_redo(ref e);
+}
+
+fn ed_push_undo(ref e: Editor) {
+  let texts = e.undo_text;
+  let rows = e.undo_row;
+  let cols = e.undo_col;
+  push(ref texts, ed_join(e.lines));
+  push(ref rows, e.row);
+  push(ref cols, e.col);
+  if len(texts) > ED_HISTORY_MAX {
+    texts = ed_drop_first_str(texts);
+    rows = ed_drop_first_int(rows);
+    cols = ed_drop_first_int(cols);
+  }
+  e.undo_text = texts;
+  e.undo_row = rows;
+  e.undo_col = cols;
+  ed_clear_redo(ref e);
+}
+
+fn ed_undo(ref e: Editor) {
+  let texts = e.undo_text;
+  if len(texts) == 0 { e.message = "nothing to undo"; return; }
+  let rt = e.redo_text;
+  let rr = e.redo_row;
+  let rc = e.redo_col;
+  push(ref rt, ed_join(e.lines));
+  push(ref rr, e.row);
+  push(ref rc, e.col);
+  e.redo_text = rt;
+  e.redo_row = rr;
+  e.redo_col = rc;
+  let rows = e.undo_row;
+  let cols = e.undo_col;
+  let n = len(texts) - 1;
+  let prev = texts[n];
+  let pr = rows[n];
+  let pc = cols[n];
+  texts = ed_drop_last_str(texts);
+  rows = ed_drop_last_int(rows);
+  cols = ed_drop_last_int(cols);
+  e.undo_text = texts;
+  e.undo_row = rows;
+  e.undo_col = cols;
+  e.lines = ed_split(prev);
+  e.row = pr;
+  e.col = pc;
+  e.scroll = 0;
+  e.sel_active = false;
+  e.dirty = true;
+  e.message = "undo";
+  editor_clamp(ref e);
+}
+
+fn ed_redo(ref e: Editor) {
+  let texts = e.redo_text;
+  if len(texts) == 0 { e.message = "nothing to redo"; return; }
+  let ut = e.undo_text;
+  let ur = e.undo_row;
+  let uc = e.undo_col;
+  push(ref ut, ed_join(e.lines));
+  push(ref ur, e.row);
+  push(ref uc, e.col);
+  e.undo_text = ut;
+  e.undo_row = ur;
+  e.undo_col = uc;
+  let rows = e.redo_row;
+  let cols = e.redo_col;
+  let n = len(texts) - 1;
+  let next = texts[n];
+  let nr = rows[n];
+  let nc = cols[n];
+  texts = ed_drop_last_str(texts);
+  rows = ed_drop_last_int(rows);
+  cols = ed_drop_last_int(cols);
+  e.redo_text = texts;
+  e.redo_row = rows;
+  e.redo_col = cols;
+  e.lines = ed_split(next);
+  e.row = nr;
+  e.col = nc;
+  e.scroll = 0;
+  e.sel_active = false;
+  e.dirty = true;
+  e.message = "redo";
+  editor_clamp(ref e);
+}
+
+// ---------- search and replace ----------
+fn ed_offset(ref e: Editor) -> int {
+  let lines = e.lines;
+  let out = 0;
+  let i = 0;
+  while i < e.row && i < len(lines) {
+    out = out + len(lines[i]) + 1;
+    i = i + 1;
+  }
+  return out + e.col;
+}
+
+fn ed_find_from(text: string, needle: string, from: int) -> int {
+  let n = len(needle);
+  if n == 0 { return -1; }
+  let i = from;
+  if i < 0 { i = 0; }
+  while i + n <= len(text) {
+    let j = 0;
+    while j < n && byte_at(text, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == n { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+struct EdPos {
+  row: int;
+  col: int;
+}
+
+fn ed_pos_at(ref lines: List[string], off: int) -> EdPos {
+  let pos = 0;
+  let i = 0;
+  while i < len(lines) {
+    let line = lines[i];
+    if off <= pos + len(line) {
+      return EdPos { row: i, col: off - pos };
+    }
+    pos = pos + len(line) + 1;
+    i = i + 1;
+  }
+  let last = len(lines) - 1;
+  if last < 0 { last = 0; }
+  return EdPos { row: last, col: len(lines[last]) };
+}
+
+fn ed_search_next(ref e: Editor, q: string) {
+  let lines = e.lines;
+  let text = ed_join(lines);
+  let cur = ed_offset(ref e);
+  let idx = ed_find_from(text, q, cur);
+  if idx < 0 && cur > 0 { idx = ed_find_from(text, q, 0); }
+  if idx < 0 {
+    e.sel_active = false;
+    e.message = "not found: " + q;
+    return;
+  }
+  let sp = ed_pos_at(ref lines, idx);
+  let ep = ed_pos_at(ref lines, idx + len(q));
+  e.anchor_row = sp.row;
+  e.anchor_col = sp.col;
+  e.row = ep.row;
+  e.col = ep.col;
+  e.sel_active = true;
+  e.message = "match L" + str(sp.row + 1) + ",C" + str(sp.col + 1);
+}
+
+fn ed_replace_all(ref e: Editor, q: string, repl: string) {
+  if len(q) == 0 { return; }
+  let text = ed_join(e.lines);
+  let out = "";
+  let pos = 0;
+  let count = 0;
+  let idx = ed_find_from(text, q,0);
+  while idx >= 0 {
+    out = out + text[pos .. idx] + repl;
+    pos = idx + len(q);
+    count = count + 1;
+    idx = ed_find_from(text, q, pos);
+  }
+  out = out + text[pos .. len(text)];
+  if count == 0 { e.message = "not found: " + q; return; }
+  e.lines = ed_split(out);
+  e.row = 0;
+  e.col = 0;
+  e.scroll = 0;
+  e.sel_active = false;
+  e.dirty = true;
+  e.message = "replaced " + str(count) + " occurrence(s)";
+}
+
+// ---------- sidebar file tree ----------
+fn ed_sort_names(ref names: List[string]) {
+  let i = 1;
+  while i < len(names) {
+    let key = names[i];
+    let j = i - 1;
+    let running = true;
+    while j >= 0 && running {
+      if names[j] > key {
+        set(ref names, j + 1, names[j]);
+        j = j - 1;
+      } else {
+        running = false;
+      }
+    }
+    set(ref names, j + 1, key);
+    i = i + 1;
+  }
+}
+
+fn ed_exp_has(expanded: List[string], path: string) -> bool {
+  let i = 0;
+  while i < len(expanded) {
+    if expanded[i] == path { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn ed_side_walk(dir: string, depth: int,
+                 ref paths: List[string], ref names: List[string],
+                 ref depths: List[int], ref dirs: List[int],
+                 ref opens: List[int],
+                 ref expanded: List[string]) -> string {
+  match fs_list(dir) {
+    Result.Ok(entries) => {
+      let dnames = List[string]();
+      let fnames = List[string]();
+      let i = 0;
+      while i < len(entries) {
+        let name = entries[i];
+        let full = fs_join(dir, name);
+        if fs_is_dir(full) {
+          push(ref dnames, name);
+        } else {
+          push(ref fnames, name);
+        }
+        i = i + 1;
+      }
+      ed_sort_names(ref dnames);
+      ed_sort_names(ref fnames);
+      i = 0;
+      while i < len(dnames) {
+        let name = dnames[i];
+        let full = fs_join(dir, name);
+        let open = 0;
+        if ed_exp_has(expanded, full) { open = 1; }
+        push(ref paths, full);
+        push(ref names, name);
+        push(ref depths, depth);
+        push(ref dirs, 1);
+        push(ref opens, open);
+        if open == 1 {
+          let err = ed_side_walk(full, depth + 1, ref paths, ref names,
+                                 ref depths, ref dirs, ref opens, ref expanded);
+          if len(err) > 0 { return err; }
+        }
+        i = i + 1;
+      }
+      i = 0;
+      while i < len(fnames) {
+        let name = fnames[i];
+        let full = fs_join(dir, name);
+        push(ref paths, full);
+        push(ref names, name);
+        push(ref depths, depth);
+        push(ref dirs, 0);
+        push(ref opens, 0);
+        i = i + 1;
+      }
+      return "";
+    }
+    Result.Err(err) => { return err; }
+  }
+}
+
+fn ed_side_index_of(ref e: Editor, needle: string) -> int {
+  let paths = e.side_paths;
+  let i = 0;
+  while i < len(paths) {
+    if paths[i] == needle { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn ed_side_is_current(ref e: Editor, path: string) -> bool {
+  if len(e.path) == 0 { return false; }
+  if path == e.path { return true; }
+  if fs_join(e.side_root, e.path) == path { return true; }
+  if e.side_root == "." && fs_parent(path) == "." && e.path == fs_name(path) {
+    return true;
+  }
+  return false;
+}
+
+fn ed_side_reload(ref e: Editor) {
+  let keep = "";
+  let old_paths = e.side_paths;
+  if e.side_sel >= 0 && e.side_sel < len(old_paths) {
+    keep = old_paths[e.side_sel];
+  }
+  let root = e.side_root;
+  if len(root) == 0 { root = "."; e.side_root = root; }
+  let paths = List[string]();
+  let names = List[string]();
+  let depths = List[int]();
+  let dirs = List[int]();
+  let opens = List[int]();
+  let expanded = e.side_expanded;
+  let err = ed_side_walk(root, 0, ref paths, ref names, ref depths, ref dirs,
+                         ref opens, ref expanded);
+  e.side_paths = paths;
+  e.side_names = names;
+  e.side_depths = depths;
+  e.side_dirs = dirs;
+  e.side_open = opens;
+  if len(err) > 0 { e.message = "sidebar: " + err; }
+  let idx = ed_side_index_of(ref e, keep);
+  if idx >= 0 {
+    e.side_sel = idx;
+  } else if e.side_sel >= len(e.side_paths) {
+    e.side_sel = len(e.side_paths) - 1;
+  }
+  if e.side_sel < 0 { e.side_sel = 0; }
+}
+
+fn ed_side_select_current(ref e: Editor) {
+  let paths = e.side_paths;
+  let i = 0;
+  while i < len(paths) {
+    if ed_side_is_current(ref e, paths[i]) {
+      e.side_sel = i;
+      return;
+    }
+    i = i + 1;
+  }
+}
+
+pub fn editor_sidebar_start(ref e: Editor) {
+  e.side_show = true;
+  e.side_focus = true;
+  let old = e.side_paths;
+  let had = len(old) > 0;
+  ed_side_reload(ref e);
+  if !had { ed_side_select_current(ref e); }
+}
+
+fn ed_side_expand(ref e: Editor, idx: int, on: bool) {
+  let paths = e.side_paths;
+  if idx < 0 || idx >= len(paths) { return; }
+  let path = paths[idx];
+  let exp = e.side_expanded;
+  let out = List[string]();
+  let i = 0;
+  while i < len(exp) {
+    if exp[i] != path { push(ref out, exp[i]); }
+    i = i + 1;
+  }
+  if on { push(ref out, path); }
+  e.side_expanded = out;
+  ed_side_reload(ref e);
+  let at = ed_side_index_of(ref e, path);
+  if at >= 0 { e.side_sel = at; }
+}
+
+fn ed_side_ascend(ref e: Editor) {
+  let current = e.side_root;
+  let parent = fs_parent(current);
+  if len(parent) == 0 {
+    if current == "." || current == "/" {
+      e.message = "sidebar: at filesystem root";
+      return;
+    }
+    parent = ".";
+  }
+  if parent == current {
+    e.message = "sidebar: at filesystem root";
+    return;
+  }
+  e.side_root = parent;
+  ed_side_reload(ref e);
+  let at = ed_side_index_of(ref e, current);
+  if at >= 0 { e.side_sel = at; } else { e.side_sel = 0; }
+}
+
+fn ed_side_parent_row(ref e: Editor, idx: int) -> int {
+  let depths = e.side_depths;
+  let paths = e.side_paths;
+  if idx < 0 || idx >= len(paths) { return idx; }
+  let d = depths[idx];
+  let parent_path = fs_parent(paths[idx]);
+  let j = idx - 1;
+  while j >= 0 {
+    if depths[j] == d - 1 && paths[j] == parent_path { return j; }
+    j = j - 1;
+  }
+  return idx;
+}
+
+fn ed_toggle_sidebar(ref e: Editor) {
+  if e.side_show {
+    e.side_show = false;
+    e.side_focus = false;
+    return;
+  }
+  e.side_show = true;
+  e.side_focus = true;
+  let old_paths = e.side_paths;
+  let had = len(old_paths) > 0 && e.side_sel >= 0 && e.side_sel < len(old_paths);
+  ed_side_reload(ref e);
+  if !had { ed_side_select_current(ref e); }
+}
+
+fn ed_finish_open(ref e: Editor, path: string) {
+  let ok = ed_load_file(ref e, path);
+  if ok {
+    e.side_focus = false;
+    if e.view_cols < 60 { e.side_show = false; }
+  }
+}
+
+fn ed_load_file(ref e: Editor, path: string) -> bool {
+  match try_read_file(path) {
+    Result.Ok(content) => {
+      e.path = path;
+      e.lines = ed_split(content);
+      e.row = 0;
+      e.col = 0;
+      e.scroll = 0;
+      e.dirty = false;
+      e.sel_active = false;
+      ed_reset_history(ref e);
+      e.message = "opened " + path;
+      return true;
+    }
+    Result.Err(err) => {
+      e.message = "open failed: " + err;
+      return false;
+    }
+  }
+}
+
+fn ed_request_open(ref e: Editor, path: string) {
+  if e.dirty {
+    e.prompt_kind = P_CONFIRM_OPEN;
+    e.prompt_target = path;
+    e.pending_open = path;
+    return;
+  }
+  ed_finish_open(ref e, path);
+}
+
+fn ed_side_key(ref e: Editor, ev: TuiEvent) -> int {
+  let n = len(e.side_paths);
+  if ev.code == TUI_UP {
+    if e.side_sel > 0 { e.side_sel = e.side_sel - 1; }
+    return ED_NONE;
+  }
+  if ev.code == TUI_DOWN {
+    if e.side_sel + 1 < n { e.side_sel = e.side_sel + 1; }
+    return ED_NONE;
+  }
+  if ev.code == TUI_HOME { e.side_sel = 0; return ED_NONE; }
+  if ev.code == TUI_END {
+    if n > 0 { e.side_sel = n - 1; }
+    return ED_NONE;
+  }
+  if ev.code == 12 {
+    e.side_sel = e.side_sel - 10;
+    if e.side_sel < 0 { e.side_sel = 0; }
+    return ED_NONE;
+  }
+  if ev.code == 13 {
+    e.side_sel = e.side_sel + 10;
+    if e.side_sel >= n { e.side_sel = n - 1; }
+    if e.side_sel < 0 { e.side_sel = 0; }
+    return ED_NONE;
+  }
+  if n == 0 { return ED_NONE; }
+  if e.side_sel < 0 || e.side_sel >= n { e.side_sel = 0; }
+  let dirs = e.side_dirs;
+  let opens = e.side_open;
+  let depths = e.side_depths;
+  let paths = e.side_paths;
+  if ev.code == TUI_RIGHT {
+    if dirs[e.side_sel] == 1 && opens[e.side_sel] == 0 {
+      ed_side_expand(ref e, e.side_sel, true);
+    }
+    return ED_NONE;
+  }
+  if ev.code == TUI_LEFT {
+    if dirs[e.side_sel] == 1 && opens[e.side_sel] == 1 {
+      ed_side_expand(ref e, e.side_sel, false);
+      return ED_NONE;
+    }
+    if depths[e.side_sel] == 0 {
+      ed_side_ascend(ref e);
+      return ED_NONE;
+    }
+    let p = ed_side_parent_row(ref e, e.side_sel);
+    if p != e.side_sel { e.side_sel = p; }
+    return ED_NONE;
+  }
+  if ev.code == TUI_ENTER {
+    if dirs[e.side_sel] == 1 {
+      if opens[e.side_sel] == 1 {
+        ed_side_expand(ref e, e.side_sel, false);
+      } else {
+        ed_side_expand(ref e, e.side_sel, true);
+      }
+    } else {
+      let target = paths[e.side_sel];
+      ed_request_open(ref e, target);
+    }
+    return ED_NONE;
+  }
+  return ED_NONE;
+}
+
+// ---------- prompts and save-as ----------
+fn ed_drop_last_scalar(text: string) -> string {
+  if len(text) == 0 { return ""; }
+  let i = ed_prev_boundary(text, len(text));
+  return text[0 .. i];
+}
+
+fn ed_prompt_line(ref e: Editor) -> string {
+  if e.prompt_kind == P_SAVE_AS { return "Save as: " + e.prompt_text; }
+  if e.prompt_kind == P_SEARCH { return "Search: " + e.prompt_text; }
+  if e.prompt_kind == P_REPLACE_FIND { return "Find: " + e.prompt_text; }
+  if e.prompt_kind == P_REPLACE_WITH {
+    return "Replace '" + e.prompt_query + "' with: " + e.prompt_text;
+  }
+  if e.prompt_kind == P_CONFIRM_QUIT {
+    return "Unsaved changes: (s)ave  (d)iscard  (c)ancel";
+  }
+  if e.prompt_kind == P_CONFIRM_OPEN {
+    return "Unsaved? Open " + e.prompt_target + ": (s)ave (d)iscard (c)ancel";
+  }
+  if e.prompt_kind == P_CONFIRM_OVERWRITE {
+    return e.prompt_target + " exists. Overwrite? (y/n)";
+  }
+  return "";
+}
+
+fn ed_prompt_hint(ref e: Editor) -> string {
+  if e.prompt_kind == P_SAVE_AS { return "Enter save  Esc cancel  Ctrl-U clear"; }
+  if e.prompt_kind == P_SEARCH { return "Enter search  Esc cancel  Ctrl-U clear"; }
+  if e.prompt_kind == P_REPLACE_FIND || e.prompt_kind == P_REPLACE_WITH {
+    return "Enter next  Esc cancel  Ctrl-U clear";
+  }
+  if e.prompt_kind == P_CONFIRM_QUIT || e.prompt_kind == P_CONFIRM_OPEN {
+    return "s save  d discard  c cancel";
+  }
+  if e.prompt_kind == P_CONFIRM_OVERWRITE { return "y overwrite  n cancel"; }
+  return "";
+}
+
+fn ed_clear_prompt_state(ref e: Editor) {
+  e.prompt_kind = P_NONE;
+  e.prompt_text = "";
+  e.prompt_query = "";
+  e.prompt_target = "";
+  e.after_prompt = 0;
+}
+
+fn ed_do_save_as(ref e: Editor, target: string) -> int {
+  let after = e.after_prompt;
+  ed_clear_prompt_state(ref e);
+  e.path = target;
+  match editor_save(ref e) {
+    Result.Ok(n) => {
+      if after == 1 {
+        e.quit = true;
+        return ED_QUIT;
+      }
+      if after == 2 {
+        let pending = e.pending_open;
+        e.pending_open = "";
+        ed_finish_open(ref e, pending);
+      }
+      return ED_NONE;
+    }
+    Result.Err(err) => { e.message = err; return ED_NONE; }
+  }
+}
+
+fn ed_confirm_key(ref e: Editor, ch: string) -> int {
+  if e.prompt_kind == P_CONFIRM_QUIT {
+    if ch == "s" || ch == "S" {
+      if len(e.path) == 0 {
+        e.prompt_kind = P_SAVE_AS;
+        e.prompt_text = "";
+        e.after_prompt = 1;
+        return ED_NONE;
+      }
+      e.prompt_kind = P_NONE;
+      match editor_save(ref e) {
+        Result.Ok(n) => { e.quit = true; return ED_QUIT; }
+        Result.Err(err) => { e.message = err; return ED_NONE; }
+      }
+    }
+    if ch == "d" || ch == "D" {
+      e.prompt_kind = P_NONE;
+      e.dirty = false;
+      e.quit = true;
+      return ED_QUIT;
+    }
+    if ch == "c" || ch == "C" {
+      e.prompt_kind = P_NONE;
+      e.message = "cancelled";
+      return ED_NONE;
+    }
+    return ED_NONE;
+  }
+  if e.prompt_kind == P_CONFIRM_OPEN {
+    if ch == "s" || ch == "S" {
+      if len(e.path) == 0 {
+        e.prompt_kind = P_SAVE_AS;
+        e.prompt_text = "";
+        e.after_prompt = 2;
+        return ED_NONE;
+      }
+      let pending = e.pending_open;
+      e.prompt_kind = P_NONE;
+      e.prompt_target = "";
+      e.pending_open = "";
+      match editor_save(ref e) {
+        Result.Ok(n) => { ed_finish_open(ref e, pending); }
+        Result.Err(err) => { e.message = err; }
+      }
+      return ED_NONE;
+    }
+    if ch == "d" || ch == "D" {
+      let pending = e.pending_open;
+      e.pending_open = "";
+      e.prompt_kind = P_NONE;
+      e.prompt_target = "";
+      e.dirty = false;
+      ed_finish_open(ref e, pending);
+      return ED_NONE;
+    }
+    if ch == "c" || ch == "C" {
+      e.prompt_kind = P_NONE;
+      e.prompt_target = "";
+      e.pending_open = "";
+      e.message = "cancelled";
+      return ED_NONE;
+    }
+    return ED_NONE;
+  }
+  if e.prompt_kind == P_CONFIRM_OVERWRITE {
+    if ch == "y" || ch == "Y" {
+      let target = e.prompt_target;
+      return ed_do_save_as(ref e, target);
+    }
+    if ch == "n" || ch == "N" || ch == "c" || ch == "C" {
+      ed_clear_prompt_state(ref e);
+      e.message = "cancelled";
+      return ED_NONE;
+    }
+    return ED_NONE;
+  }
+  return ED_NONE;
+}
+
+fn ed_prompt_submit(ref e: Editor) -> int {
+  if e.prompt_kind == P_SAVE_AS {
+    let target = e.prompt_text;
+    if len(target) == 0 {
+      ed_clear_prompt_state(ref e);
+      e.message = "save as: empty path";
+      return ED_NONE;
+    }
+    if fs_is_dir(target) {
+      ed_clear_prompt_state(ref e);
+      e.message = "save as: is a directory";
+      return ED_NONE;
+    }
+    if target != e.path && file_exists(target) {
+      e.prompt_kind = P_CONFIRM_OVERWRITE;
+      e.prompt_target = target;
+      return ED_NONE;
+    }
+    return ed_do_save_as(ref e, target);
+  }
+  if e.prompt_kind == P_SEARCH {
+    let q = e.prompt_text;
+    e.prompt_kind = P_NONE;
+    e.prompt_text = "";
+    if len(q) == 0 {
+      e.message = "search cancelled";
+      return ED_NONE;
+    }
+    e.search_last = q;
+    ed_search_next(ref e, q);
+    return ED_NONE;
+  }
+  if e.prompt_kind == P_REPLACE_FIND {
+    let q = e.prompt_text;
+    if len(q) == 0 {
+      e.prompt_kind = P_NONE;
+      e.prompt_text = "";
+      e.message = "replace cancelled";
+      return ED_NONE;
+    }
+    e.prompt_query = q;
+    e.prompt_kind = P_REPLACE_WITH;
+    e.prompt_text = e.replace_last;
+    return ED_NONE;
+  }
+  if e.prompt_kind == P_REPLACE_WITH {
+    let repl = e.prompt_text;
+    let q = e.prompt_query;
+    e.replace_last = repl;
+    e.prompt_kind = P_NONE;
+    e.prompt_text = "";
+    e.prompt_query = "";
+    let text = ed_join(e.lines);
+    let count = 0;
+    let pos = 0;
+    let idx = ed_find_from(text, q, 0);
+    while idx >= 0 {
+      count = count + 1;
+      pos = idx + len(q);
+      idx = ed_find_from(text, q, pos);
+    }
+    let ignored_pos = pos;
+    if count > 0 { ed_push_undo(ref e); }
+    ed_replace_all(ref e, q, repl);
+    return ED_NONE;
+  }
+  return ED_NONE;
+}
+
+fn ed_prompt_apply(ref e: Editor, ev: TuiEvent) -> int {
+  if ev.kind == TUI_PASTE_TEXT {
+    if e.prompt_kind == P_CONFIRM_QUIT || e.prompt_kind == P_CONFIRM_OPEN ||
+       e.prompt_kind == P_CONFIRM_OVERWRITE {
+      return ED_NONE;
+    }
+    e.prompt_text = e.prompt_text + ev.text;
+    return ED_NONE;
+  }
+  if ev.kind == TUI_CTRL {
+    let confirm = e.prompt_kind == P_CONFIRM_QUIT ||
+                  e.prompt_kind == P_CONFIRM_OPEN ||
+                  e.prompt_kind == P_CONFIRM_OVERWRITE;
+    if !confirm && ev.code == 21 { e.prompt_text = ""; }
+    return ED_NONE;
+  }
+  if ev.kind == TUI_PASTE_START || ev.kind == TUI_PASTE_END ||
+     ev.kind == TUI_MOUSE {
+    return ED_NONE;
+  }
+  if ev.kind == TUI_KEY {
+    if ev.code == TUI_ESC {
+      ed_clear_prompt_state(ref e);
+      e.pending_open = "";
+      e.message = "cancelled";
+      return ED_NONE;
+    }
+    let confirm = e.prompt_kind == P_CONFIRM_QUIT ||
+                  e.prompt_kind == P_CONFIRM_OPEN ||
+                  e.prompt_kind == P_CONFIRM_OVERWRITE;
+    if confirm {
+      if len(ev.text) > 0 { return ed_confirm_key(ref e, ev.text); }
+      return ED_NONE;
+    }
+    if ev.code == TUI_ENTER { return ed_prompt_submit(ref e); }
+    if ev.code == TUI_BACKSPACE {
+      e.prompt_text = ed_drop_last_scalar(e.prompt_text);
+      return ED_NONE;
+    }
+    if len(ev.text) > 0 && ev.code != TUI_TAB {
+      e.prompt_text = e.prompt_text + ev.text;
+    }
+  }
+  return ED_NONE;
+}
+
+// ---------- event dispatch ----------
 pub fn editor_apply(ref e: Editor, ev: TuiEvent) -> int {
   e.message = "";
+  if ev.kind == TUI_SIGNAL {
+    e.quit = true;
+    e.message = "signal";
+    return ED_QUIT;
+  }
+  if e.prompt_kind != P_NONE {
+    return ed_prompt_apply(ref e, ev);
+  }
   if ev.kind == TUI_PASTE_TEXT {
+    ed_push_undo(ref e);
     editor_insert(ref e, ev.text);
     return ED_NONE;
   }
@@ -435,19 +1331,58 @@ pub fn editor_apply(ref e: Editor, ev: TuiEvent) -> int {
      ev.kind == TUI_MOUSE {
     return ED_NONE;
   }
-  if ev.kind == TUI_SIGNAL {
-    e.quit = true;
-    e.message = "signal";
-    return ED_QUIT;
-  }
   if ev.kind == TUI_CTRL {
     if ev.code == 24 {
+      if e.dirty {
+        e.prompt_kind = P_CONFIRM_QUIT;
+        return ED_NONE;
+      }
       e.quit = true;
       return ED_QUIT;
     }
-    if ev.code == 19 { return ED_SAVE; }
+    if ev.code == 19 {
+      if len(e.path) == 0 {
+        e.prompt_kind = P_SAVE_AS;
+        e.prompt_text = "";
+        e.after_prompt = 0;
+        return ED_NONE;
+      }
+      return ED_SAVE;
+    }
+    if ev.code == 15 {
+      e.prompt_kind = P_SAVE_AS;
+      e.prompt_text = e.path;
+      e.after_prompt = 0;
+      return ED_NONE;
+    }
+    if ev.code == 23 {
+      e.prompt_kind = P_SEARCH;
+      e.prompt_text = e.search_last;
+      e.after_prompt = 0;
+      return ED_NONE;
+    }
+    if ev.code == 18 {
+      e.prompt_kind = P_REPLACE_FIND;
+      e.prompt_text = "";
+      e.prompt_query = "";
+      e.after_prompt = 0;
+      return ED_NONE;
+    }
+    if ev.code == 20 {
+      ed_toggle_sidebar(ref e);
+      return ED_NONE;
+    }
+    if ev.code == 26 {
+      ed_undo(ref e);
+      return ED_NONE;
+    }
+    if ev.code == 25 {
+      ed_redo(ref e);
+      return ED_NONE;
+    }
     if ev.code == 3 { ed_copy(ref e); return ED_NONE; }
     if ev.code == 22 {
+      ed_push_undo(ref e);
       let ignored_sel = ed_delete_selection(ref e);
       ed_paste(ref e, e.clip);
       return ED_NONE;
@@ -459,6 +1394,28 @@ pub fn editor_apply(ref e: Editor, ev: TuiEvent) -> int {
     return ED_NONE;
   }
   if ev.kind == TUI_KEY {
+    if ev.code == TUI_ESC {
+      if e.help {
+        e.help = false;
+        return ED_NONE;
+      }
+      if e.side_show {
+        if e.side_focus {
+          if e.view_cols < 60 {
+            e.side_show = false;
+            e.side_focus = false;
+          } else {
+            e.side_focus = false;
+          }
+        } else {
+          e.side_focus = true;
+        }
+      }
+      return ED_NONE;
+    }
+    if e.side_show && e.side_focus {
+      return ed_side_key(ref e, ev);
+    }
     if ev.code == TUI_UP || ev.code == TUI_DOWN || ev.code == TUI_LEFT ||
        ev.code == TUI_RIGHT || ev.code == TUI_HOME || ev.code == TUI_END {
       let shift = (ev.mods & TUI_MOD_SHIFT) != 0;
@@ -493,19 +1450,23 @@ pub fn editor_apply(ref e: Editor, ev: TuiEvent) -> int {
       return ED_NONE;
     }
     if ev.code == TUI_BACKSPACE {
+      ed_push_undo(ref e);
       if !ed_delete_selection(ref e) { editor_backspace(ref e); }
       return ED_NONE;
     }
     if ev.code == TUI_DELETE {
+      ed_push_undo(ref e);
       if !ed_delete_selection(ref e) { editor_delete(ref e); }
       return ED_NONE;
     }
     if ev.code == TUI_ENTER {
+      ed_push_undo(ref e);
       let ignored_sel = ed_delete_selection(ref e);
       editor_newline(ref e);
       return ED_NONE;
     }
     if len(ev.text) > 0 {
+      ed_push_undo(ref e);
       let ignored_sel = ed_delete_selection(ref e);
       editor_insert(ref e, ev.text);
     }
@@ -546,9 +1507,79 @@ pub fn editor_update_scroll(ref e: Editor, visible_rows: int) {
   if e.scroll < 0 { e.scroll = 0; }
 }
 
+fn ed_side_width(cols: int) -> int {
+  let w = cols / 4;
+  if w < 20 { w = 20; }
+  if w > 32 { w = 32; }
+  if w > cols - 10 { w = cols - 10; }
+  if w < 8 { w = 8; }
+  return w;
+}
+
+fn ed_clip_text(text: string, width: int) -> string {
+  if width <= 0 { return ""; }
+  if len(text) <= width { return text; }
+  let n = surface_prefix_bytes(text, width);
+  if n >= len(text) { return text; }
+  return text[0 .. n];
+}
+
+fn ed_side_render(ref e: Editor, ref surface: Surface, side: Rect) {
+  if side.h < 1 || side.w < 1 { return; }
+  let names = e.side_names;
+  let n = len(names);
+  if e.side_sel >= n { e.side_sel = n - 1; }
+  if e.side_sel < 0 { e.side_sel = 0; }
+  if e.side_sel < e.side_scroll { e.side_scroll = e.side_sel; }
+  if e.side_sel >= e.side_scroll + side.h {
+    e.side_scroll = e.side_sel - side.h + 1;
+  }
+  if e.side_scroll < 0 { e.side_scroll = 0; }
+  let row = 0;
+  while row < side.h {
+    let col = 0;
+    while col < side.w {
+      surface_set(ref surface, side.y + row, side.x + col, " ", 0);
+      col = col + 1;
+    }
+    let idx = e.side_scroll + row;
+    if idx >= 0 && idx < n {
+      let depths = e.side_depths;
+      let dirs = e.side_dirs;
+      let opens = e.side_open;
+      let paths = e.side_paths;
+      let d = depths[idx];
+      if d > 16 { d = 16; }
+      let line = "";
+      let pad = 0;
+      while pad < d * 2 { line = line + " "; pad = pad + 1; }
+      if dirs[idx] == 1 {
+        if opens[idx] == 1 { line = line + "v "; } else { line = line + "> "; }
+      } else {
+        line = line + "  ";
+      }
+      line = line + names[idx];
+      if ed_side_is_current(ref e, paths[idx]) && e.dirty {
+        line = line + " *";
+      }
+      let style = 0;
+      if idx == e.side_sel {
+        if e.side_focus { style = TS_INVERSE; } else { style = TS_UNDERLINE; }
+      } else if ed_side_is_current(ref e, paths[idx]) {
+        style = TS_BOLD;
+      }
+      surface_write(ref surface, side.y + row, side.x,
+                    ed_clip_text(line, side.w), style);
+    }
+    row = row + 1;
+  }
+}
+
 pub fn editor_render(ref e: Editor, ref surface: Surface) {
   let rows = surface_rows(ref surface);
   let cols = surface_cols(ref surface);
+  e.view_rows = rows;
+  e.view_cols = cols;
   let constraints = List[Constraint]();
   push(ref constraints, constraint_fixed(1));
   push(ref constraints, constraint_fill(1));
@@ -559,105 +1590,174 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
     return;
   }
   let header = get(ref areas, 0);
-  let body = get(ref areas, 1);
+  let body_full = get(ref areas, 1);
   let status_area = get(ref areas, 2);
-  editor_update_scroll(ref e, body.h);
-  surface_write(ref surface, header.y, header.x,
-                "nib 0.1", TS_BOLD);
-
-  let has_sel = false;
-  let sel_sr = 0;
-  let sel_sc = 0;
-  let sel_er = 0;
-  let sel_ec = 0;
-  if e.sel_active {
-    let rng = ed_range(ref e);
-    if rng.sr != rng.er || rng.sc != rng.ec {
-      has_sel = true;
-      sel_sr = rng.sr;
-      sel_sc = rng.sc;
-      sel_er = rng.er;
-      sel_ec = rng.ec;
-    }
-  }
-  let lines = e.lines;
-  let digits = ed_digits(len(lines));
-  let r = 0;
-  while r < body.h && r + e.scroll < len(lines) {
-    let ar = r + e.scroll;
-    let line = ed_get(lines, ar);
-    let num = str(ar + 1);
-    let pad = digits - len(num);
-    let label = "";
-    while pad > 0 {
-      label = label + " ";
-      pad = pad - 1;
-    }
-    label = label + num + " ";
-    let x = body.x;
-    x = x + surface_write(ref surface, body.y + r, x, label, TS_DIM);
-    if !has_sel || ar < sel_sr || ar > sel_er {
-      x = x + surface_write(ref surface, body.y + r, x, line, 0);
+  let body = body_full;
+  let side_rect = body_full;
+  let sep_col = 0 - 1;
+  if e.side_show {
+    if cols < 60 {
+      side_rect = body_full;
+      body = rect_new(body_full.x, body_full.y, 0, body_full.h);
     } else {
-      let a = 0;
-      if ar == sel_sr { a = sel_sc; }
-      let b = len(line);
-      if ar == sel_er { b = sel_ec; }
-      if a < 0 { a = 0; }
-      if a > len(line) { a = len(line); }
-      if b < a { b = a; }
-      if b > len(line) { b = len(line); }
-      x = x + surface_write(ref surface, body.y + r, x, line[0 .. a], 0);
-      x = x + surface_write(ref surface, body.y + r, x, line[a .. b],
-                            TS_INVERSE);
-      x = x + surface_write(ref surface, body.y + r, x,
-                            line[b .. len(line)], 0);
+      let sw = ed_side_width(cols);
+      side_rect = rect_new(body_full.x, body_full.y, sw, body_full.h);
+      sep_col = body_full.x + sw;
+      body = rect_new(body_full.x + sw + 1, body_full.y,
+                      body_full.w - sw - 1, body_full.h);
     }
-    while x < body.x + body.w {
-      surface_set(ref surface, body.y + r, x, " ", 0);
-      x = x + 1;
-    }
-    r = r + 1;
   }
-  let clear_row = r;
-  while clear_row < body.h {
-    let clear_col = 0;
-    while clear_col < body.w {
-      surface_set(ref surface, body.y + clear_row, body.x + clear_col,
-                  " ", 0);
-      clear_col = clear_col + 1;
+  if e.side_show && len(e.side_root) > 0 {
+    surface_write(ref surface, header.y, header.x,
+                  "nib 0.2  " + e.side_root, TS_BOLD);
+  } else {
+    surface_write(ref surface, header.y, header.x, "nib 0.2", TS_BOLD);
+  }
+  editor_update_scroll(ref e, body.h);
+
+  if body.w > 0 {
+    let has_sel = false;
+    let sel_sr = 0;
+    let sel_sc = 0;
+    let sel_er = 0;
+    let sel_ec = 0;
+    if e.sel_active {
+      let rng = ed_range(ref e);
+      if rng.sr != rng.er || rng.sc != rng.ec {
+        has_sel = true;
+        sel_sr = rng.sr;
+        sel_sc = rng.sc;
+        sel_er = rng.er;
+        sel_ec = rng.ec;
+      }
     }
-    clear_row = clear_row + 1;
+    let lines = e.lines;
+    let digits = ed_digits(len(lines));
+    let r = 0;
+    while r < body.h && r + e.scroll < len(lines) {
+      let ar = r + e.scroll;
+      let line = ed_get(lines, ar);
+      let num = str(ar + 1);
+      let pad = digits - len(num);
+      let label = "";
+      while pad > 0 {
+        label = label + " ";
+        pad = pad - 1;
+      }
+      label = label + num + " ";
+      let x = body.x;
+      x = x + surface_write(ref surface, body.y + r, x, label, TS_DIM);
+      if !has_sel || ar < sel_sr || ar > sel_er {
+        x = x + surface_write(ref surface, body.y + r, x, line, 0);
+      } else {
+        let a = 0;
+        if ar == sel_sr { a = sel_sc; }
+        let b = len(line);
+        if ar == sel_er { b = sel_ec; }
+        if a < 0 { a = 0; }
+        if a > len(line) { a = len(line); }
+        if b < a { b = a; }
+        if b > len(line) { b = len(line); }
+        x = x + surface_write(ref surface, body.y + r, x, line[0 .. a], 0);
+        x = x + surface_write(ref surface, body.y + r, x, line[a .. b],
+                              TS_INVERSE);
+        x = x + surface_write(ref surface, body.y + r, x,
+                              line[b .. len(line)], 0);
+      }
+      while x < body.x + body.w {
+        surface_set(ref surface, body.y + r, x, " ", 0);
+        x = x + 1;
+      }
+      r = r + 1;
+    }
+    let clear_row = r;
+    while clear_row < body.h {
+      let clear_col = 0;
+      while clear_col < body.w {
+        surface_set(ref surface, body.y + clear_row, body.x + clear_col,
+                    " ", 0);
+        clear_col = clear_col + 1;
+      }
+      clear_row = clear_row + 1;
+    }
   }
 
-  let name = e.path;
-  if len(name) == 0 { name = "(new file)"; }
-  let mark = " ";
-  if e.dirty { mark = " *"; }
-  let left = name + mark + "  L" + str(e.row + 1) + ",C" + str(e.col + 1);
-  let right = "Ctrl-S save  Ctrl-X quit  " + e.message;
-  widget_status_bar(ref surface, status_area, left, right, TS_INVERSE);
+  if e.side_show {
+    ed_side_render(ref e, ref surface, side_rect);
+    if sep_col >= 0 {
+      let rr = 0;
+      while rr < body_full.h {
+        surface_set(ref surface, body_full.y + rr, sep_col, "|", TS_DIM);
+        rr = rr + 1;
+      }
+    }
+  }
+
+  if e.prompt_kind != P_NONE {
+    let prompt = ed_prompt_line(ref e);
+    let hint = ed_prompt_hint(ref e);
+    widget_status_bar(ref surface, status_area, prompt, hint, TS_INVERSE);
+  } else if e.side_show && e.side_focus {
+    let right = "Enter open  Left up  Esc edit  Ctrl-T hide  " + e.message;
+    widget_status_bar(ref surface, status_area, "Explorer", right, TS_INVERSE);
+  } else {
+    let name = e.path;
+    if len(name) == 0 { name = "(new file)"; }
+    let mark = " ";
+    if e.dirty { mark = " *"; }
+    let left = name + mark + "  L" + str(e.row + 1) + ",C" + str(e.col + 1);
+    let right = "Ctrl-S save  Ctrl-O as  Ctrl-W find  Ctrl-R repl  Ctrl-X quit  " + e.message;
+    if e.side_show {
+      right = "Esc explorer  Ctrl-T hide  " + right;
+    }
+    widget_status_bar(ref surface, status_area, left, right, TS_INVERSE);
+  }
 
   if e.help {
     let help_lines = List[string]();
-    push(ref help_lines, "Ctrl-S save   Ctrl-X quit  Ctrl-G help");
-    push(ref help_lines, "Arrows move   Home/End");
+    push(ref help_lines, "Ctrl-S save   Ctrl-O save as   Ctrl-X quit  Ctrl-G help");
+    push(ref help_lines, "Ctrl-W search  Ctrl-R replace  Ctrl-Z undo  Ctrl-Y redo");
+    push(ref help_lines, "Ctrl-T sidebar  Esc focus  Arrows move  Home/End");
     push(ref help_lines, "Shift+Arrows select  Ctrl-C copy  Ctrl-V paste");
-    push(ref help_lines, "Ctrl+Arrows word/line  Edit/Enter  Backspace");
+    push(ref help_lines, "Sidebar: Enter open  Right expand  Left collapse/up");
+    push(ref help_lines, "Ctrl+Arrows word/line  Backspace Delete Enter");
+    push(ref help_lines, "Prompts: Enter confirm  Esc cancel  Ctrl-U clear");
     let width = cols - 4;
-    if width > 52 { width = 52; }
-    let height = body.h - 1;
-    if height > 6 { height = 6; }
-    let box = rect_new((cols - width) / 2, body.y, width, height);
+    if width > 62 { width = 62; }
+    let height = body_full.h - 1;
+    if height > 9 { height = 9; }
+    let box = rect_new((cols - width) / 2, body_full.y, width, height);
     widget_help_overlay(ref surface, box, "HELP", ref help_lines, true);
   }
 }
 
 pub fn editor_cursor_row(ref e: Editor) -> int {
+  if e.prompt_kind != P_NONE {
+    let r = e.view_rows - 1;
+    if r < 0 { r = 0; }
+    return r;
+  }
+  if e.side_show && (e.side_focus || e.view_cols < 60) {
+    let r = 1 + e.side_sel - e.side_scroll;
+    if r < 1 { r = 1; }
+    if r > e.view_rows - 2 { r = e.view_rows - 2; }
+    if r < 0 { r = 0; }
+    return r;
+  }
   return 1 + e.row - e.scroll;
 }
 
 pub fn editor_cursor_col(ref e: Editor) -> int {
+  if e.prompt_kind != P_NONE {
+    let p = ed_prompt_line(ref e);
+    let c = len(p);
+    if c >= e.view_cols { return e.view_cols - 1; }
+    if c < 0 { return 0; }
+    return c;
+  }
+  if e.side_show && (e.side_focus || e.view_cols < 60) {
+    return 1;
+  }
   let line = ed_line(ref e);
   let i = 0;
   let n = 0;
@@ -668,5 +1768,11 @@ pub fn editor_cursor_col(ref e: Editor) -> int {
     i = i + w;
     n = n + 1;
   }
-  return ed_gutter_width(ref e) + n;
+  let out = ed_gutter_width(ref e) + n;
+  if e.side_show && e.view_cols >= 60 {
+    out = out + ed_side_width(e.view_cols) + 1;
+  }
+  if out >= e.view_cols { out = e.view_cols - 1; }
+  if out < 0 { out = 0; }
+  return out;
 }

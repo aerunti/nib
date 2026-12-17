@@ -143,5 +143,256 @@ fn main() {
   check(editor_text(ref y) == "Z\n", "selection replaced with newline");
 
   let ignored_remove = fs_remove(path);
+
+  // ---- sidebar tree, prompts, search/replace, save as, undo/redo ----
+  let tree = "editor_test_tree";
+  let ignored_0 = fs_remove(tree + "/sub/c.txt");
+  let ignored_1 = fs_remove(tree + "/a.txt");
+  let ignored_2 = fs_remove(tree + "/b.txt");
+  let ignored_3 = fs_remove(tree + "/new.txt");
+  let ignored_4 = fs_remove(tree + "/q.txt");
+  let ignored_5 = fs_remove(tree + "/sub");
+  let ignored_6 = fs_remove(tree);
+  let made_root = fs_mkdir(tree);
+  let made_sub = fs_mkdir(tree + "/sub");
+  write_file(tree + "/a.txt", "A");
+  write_file(tree + "/b.txt", "B");
+  write_file(tree + "/sub/c.txt", "C");
+
+  let se = editor_new(tree + "/a.txt", "A");
+  se.side_root = tree;
+  editor_sidebar_start(ref se);
+  check(se.side_show && se.side_focus, "sidebar opens focused");
+  check(len(se.side_names) == 3, "sidebar lists root entries");
+  check(se.side_names[0] == "sub" && se.side_names[1] == "a.txt" &&
+        se.side_names[2] == "b.txt", "sidebar dirs first and sorted");
+  check(se.side_sel == 1, "sidebar selects current file");
+  let sb = surface_new(10, 60);
+  editor_render(ref se, ref sb);
+  let sterm = test_terminal(10, 60);
+  check(test_apply(ref sterm, surface_ansi(ref sb)) > 0, "sidebar frame");
+  let ssnap = test_snapshot(ref sterm);
+  check(text_contains(ssnap, "editor_test_tree"), "sidebar root in header");
+  check(text_contains(ssnap, "> sub"), "closed directory marker");
+  check(text_contains(ssnap, "a.txt"), "file entry rendered");
+  check(text_contains(ssnap, "Explorer"), "sidebar focus status");
+
+  check(editor_apply(ref se, test_event(TUI_KEY, TUI_UP, "")) == ED_NONE,
+        "sidebar up");
+  check(se.side_sel == 0, "up selects sub");
+  check(editor_apply(ref se, test_event(TUI_KEY, TUI_RIGHT, "")) == ED_NONE,
+        "sidebar expand right");
+  check(len(se.side_names) == 4 && se.side_names[1] == "c.txt" &&
+        se.side_depths[1] == 1, "sub expanded with nested file");
+  check(editor_apply(ref se, test_event(TUI_KEY, TUI_DOWN, "")) == ED_NONE,
+        "sidebar down to nested");
+  check(se.side_sel == 1, "nested selected");
+  check(editor_apply(ref se, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "sidebar enter opens file");
+  check(se.path == tree + "/sub/c.txt" && editor_text(ref se) == "C",
+        "sidebar open loads target");
+  check(se.side_show && !se.side_focus, "sidebar stays open, focus editor");
+  check(editor_apply(ref se, test_event(TUI_KEY, TUI_ESC, "")) == ED_NONE,
+        "esc focuses sidebar");
+  check(se.side_focus, "sidebar focused via esc");
+  check(editor_apply(ref se, test_event(TUI_KEY, TUI_LEFT, "")) == ED_NONE,
+        "left moves to parent row");
+  check(se.side_sel == 0 && se.side_names[se.side_sel] == "sub",
+        "parent directory selected");
+  check(editor_apply(ref se, test_event(TUI_KEY, TUI_LEFT, "")) == ED_NONE,
+        "left collapses open dir");
+  check(len(se.side_names) == 3, "collapsed hides children");
+  check(editor_apply(ref se, test_ctrl(20)) == ED_NONE, "ctrl-t hides sidebar");
+  check(!se.side_show && !se.side_focus, "sidebar hidden");
+
+  let ap = editor_new(tree + "/sub/c.txt", "C");
+  ap.side_root = tree + "/sub";
+  editor_sidebar_start(ref ap);
+  check(len(ap.side_names) == 1 && ap.side_sel == 0, "sub root selected");
+  check(editor_apply(ref ap, test_event(TUI_KEY, TUI_LEFT, "")) == ED_NONE,
+        "left at top level ascends");
+  check(ap.side_root == tree, "sidebar root ascended");
+  check(ap.side_sel == 0 && ap.side_names[0] == "sub",
+        "ascend selects child directory");
+
+  let dg = editor_new(tree + "/a.txt", "A");
+  dg.side_root = tree;
+  editor_sidebar_start(ref dg);
+  check(editor_apply(ref dg, test_event(TUI_KEY, TUI_ESC, "")) == ED_NONE,
+        "esc focuses editor for typing");
+  check(!dg.side_focus, "editor focused");
+  check(editor_apply(ref dg, test_key("!")) == ED_NONE, "dirty edit");
+  check(dg.dirty, "dirty flag set");
+  check(editor_apply(ref dg, test_event(TUI_KEY, TUI_ESC, "")) == ED_NONE,
+        "esc returns to sidebar");
+  check(editor_apply(ref dg, test_event(TUI_KEY, TUI_DOWN, "")) == ED_NONE,
+        "select b.txt");
+  check(dg.side_sel == 2, "b.txt selected");
+  check(editor_apply(ref dg, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "open dirty guard");
+  check(dg.prompt_kind == P_CONFIRM_OPEN, "confirm open prompt");
+  check(dg.path == tree + "/a.txt" && editor_text(ref dg) == "!A",
+        "buffer preserved while prompt");
+  check(editor_apply(ref dg, test_key("c")) == ED_NONE, "cancel open");
+  check(dg.prompt_kind == P_NONE && dg.path == tree + "/a.txt", "cancel keeps");
+  check(editor_apply(ref dg, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "open guard again");
+  check(editor_apply(ref dg, test_key("d")) == ED_NONE, "discard and open");
+  check(dg.path == tree + "/b.txt" && editor_text(ref dg) == "B", "b loaded");
+  check(!dg.dirty && !dg.side_focus, "discard clears dirty and focus");
+
+  let nr = editor_new(tree + "/a.txt", "A");
+  nr.side_root = tree;
+  editor_sidebar_start(ref nr);
+  let narrow = surface_new(10, 40);
+  editor_render(ref nr, ref narrow);
+  let nterm1 = test_terminal(10, 40);
+  check(test_apply(ref nterm1, surface_ansi(ref narrow)) > 0, "narrow frame");
+  let nsnap1 = test_snapshot(ref nterm1);
+  check(text_contains(nsnap1, "> sub"), "narrow sidebar full body");
+  check(!text_contains(nsnap1, "1 A"), "narrow hides editor");
+  check(editor_apply(ref nr, test_event(TUI_KEY, TUI_ESC, "")) == ED_NONE,
+        "esc closes narrow sidebar");
+  check(!nr.side_show && !nr.side_focus, "narrow sidebar hidden");
+  let narrow2 = surface_new(10, 40);
+  editor_render(ref nr, ref narrow2);
+  let nterm2 = test_terminal(10, 40);
+  check(test_apply(ref nterm2, surface_ansi(ref narrow2)) > 0, "restored frame");
+  check(text_contains(test_snapshot(ref nterm2), "1 A"), "editor restored");
+
+  let to = editor_new(tree + "/a.txt", "A");
+  to.side_root = tree;
+  check(editor_apply(ref to, test_key("Z")) == ED_NONE, "type before toggle");
+  let wide_toggle = surface_new(10, 60);
+  editor_render(ref to, ref wide_toggle);
+  check(editor_apply(ref to, test_ctrl(20)) == ED_NONE, "ctrl-t shows sidebar");
+  check(to.side_show && to.side_focus, "shown focused");
+  check(editor_text(ref to) == "ZA" && to.col == 1 && to.row == 0,
+        "toggle preserves buffer and cursor");
+  editor_render(ref to, ref wide_toggle);
+  let tterm = test_terminal(10, 60);
+  check(test_apply(ref tterm, surface_ansi(ref wide_toggle)) > 0, "dirty frame");
+  check(text_contains(test_snapshot(ref tterm), "a.txt *"), "dirty marker");
+  check(editor_apply(ref to, test_ctrl(20)) == ED_NONE, "ctrl-t hides");
+  check(!to.side_show && !to.side_focus && to.col == 1, "hide preserves cursor");
+
+  let sa = editor_new("", "abc");
+  check(editor_apply(ref sa, test_ctrl(19)) == ED_NONE, "ctrl-s unnamed prompt");
+  check(sa.prompt_kind == P_SAVE_AS, "save-as prompt on unnamed");
+  check(editor_apply(ref sa, test_key(tree + "/new.txt")) == ED_NONE,
+        "type save-as path");
+  check(editor_apply(ref sa, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit save-as");
+  check(sa.path == tree + "/new.txt" && !sa.dirty, "save-as updates path");
+  check(read_file(tree + "/new.txt") == "abc\n", "save-as wrote file");
+
+  let ov = editor_new(tree + "/new.txt", "NEW");
+  check(editor_apply(ref ov, test_ctrl(15)) == ED_NONE, "ctrl-o save-as");
+  check(ov.prompt_kind == P_SAVE_AS, "save as prompt prefilled");
+  check(editor_apply(ref ov, test_ctrl(21)) == ED_NONE, "ctrl-u clears prompt");
+  check(editor_apply(ref ov, test_key(tree + "/a.txt")) == ED_NONE,
+        "type existing target");
+  check(editor_apply(ref ov, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit existing target");
+  check(ov.prompt_kind == P_CONFIRM_OVERWRITE, "overwrite prompt");
+  check(editor_apply(ref ov, test_key("n")) == ED_NONE, "decline overwrite");
+  check(read_file(tree + "/a.txt") == "A", "declined overwrite untouched");
+  check(editor_apply(ref ov, test_ctrl(15)) == ED_NONE, "ctrl-o again");
+  check(editor_apply(ref ov, test_ctrl(21)) == ED_NONE, "clear prefilled path");
+  check(editor_apply(ref ov, test_key(tree + "/a.txt")) == ED_NONE, "type path");
+  check(editor_apply(ref ov, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit path");
+  check(editor_apply(ref ov, test_key("y")) == ED_NONE, "accept overwrite");
+  check(ov.path == tree + "/a.txt" && read_file(tree + "/a.txt") == "NEW\n",
+        "overwrite saved new content");
+
+  let sr = editor_new("", "alpha beta\nalpha");
+  check(editor_apply(ref sr, test_ctrl(23)) == ED_NONE, "ctrl-w search prompt");
+  check(sr.prompt_kind == P_SEARCH, "search prompt kind");
+  check(editor_apply(ref sr, test_key("alpha")) == ED_NONE, "type query");
+  check(editor_apply(ref sr, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "run search");
+  check(sr.row == 0 && sr.col == 5 && sr.sel_active &&
+        sr.anchor_row == 0 && sr.anchor_col == 0, "first match selected");
+  check(editor_apply(ref sr, test_ctrl(23)) == ED_NONE, "search again");
+  check(editor_apply(ref sr, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "next match");
+  check(sr.row == 1 && sr.col == 5 && sr.anchor_row == 1 &&
+        sr.anchor_col == 0, "second match selected");
+  check(editor_apply(ref sr, test_ctrl(23)) == ED_NONE, "search again wrap");
+  check(editor_apply(ref sr, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "wrapped match");
+  check(sr.row == 0 && sr.col == 5 && sr.anchor_row == 0, "wrapped to first");
+  check(editor_apply(ref sr, test_ctrl(23)) == ED_NONE, "open search for miss");
+  check(editor_apply(ref sr, test_ctrl(21)) == ED_NONE, "clear search text");
+  check(editor_apply(ref sr, test_key("zzz")) == ED_NONE, "type missing query");
+  check(editor_apply(ref sr, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "search missing");
+  check(!sr.sel_active && sr.message == "not found: zzz", "not found message");
+
+  let rp = editor_new("", "one two one");
+  check(editor_apply(ref rp, test_ctrl(18)) == ED_NONE, "ctrl-r replace prompt");
+  check(rp.prompt_kind == P_REPLACE_FIND, "replace find prompt");
+  check(editor_apply(ref rp, test_key("one")) == ED_NONE, "type find");
+  check(editor_apply(ref rp, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit find");
+  check(rp.prompt_kind == P_REPLACE_WITH, "replace with prompt");
+  check(editor_apply(ref rp, test_key("1")) == ED_NONE, "type replacement");
+  check(editor_apply(ref rp, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit replacement");
+  check(editor_text(ref rp) == "1 two 1" && rp.dirty, "replace all applied");
+  check(rp.message == "replaced 2 occurrence(s)", "replacement count");
+  check(editor_apply(ref rp, test_ctrl(26)) == ED_NONE, "ctrl-z undo");
+  check(editor_text(ref rp) == "one two one", "undo restores replace");
+  check(editor_apply(ref rp, test_ctrl(25)) == ED_NONE, "ctrl-y redo");
+  check(editor_text(ref rp) == "1 two 1", "redo restores replace");
+
+  let un = editor_new("", "abc");
+  check(editor_apply(ref un, test_key("X")) == ED_NONE, "insert for undo");
+  check(editor_text(ref un) == "Xabc", "insert before undo");
+  check(editor_apply(ref un, test_ctrl(26)) == ED_NONE, "undo insert");
+  check(editor_text(ref un) == "abc" && un.row == 0 && un.col == 0,
+        "undo text and cursor");
+  check(editor_apply(ref un, test_ctrl(25)) == ED_NONE, "redo insert");
+  check(editor_text(ref un) == "Xabc" && un.col == 1, "redo text and cursor");
+
+  write_file(tree + "/q.txt", "Q");
+  let qf = editor_new(tree + "/q.txt", "Q");
+  check(editor_apply(ref qf, test_key("!")) == ED_NONE, "dirty q edit");
+  check(editor_apply(ref qf, test_ctrl(24)) == ED_NONE, "quit dirty prompts");
+  check(qf.prompt_kind == P_CONFIRM_QUIT, "quit confirm prompt");
+  check(editor_apply(ref qf, test_key("c")) == ED_NONE, "cancel quit");
+  check(qf.prompt_kind == P_NONE && !qf.quit, "quit cancelled");
+  check(editor_apply(ref qf, test_ctrl(24)) == ED_NONE, "quit dirty again");
+  check(editor_apply(ref qf, test_key("s")) == ED_QUIT, "save then quit");
+  check(read_file(tree + "/q.txt") == "!Q\n" && qf.quit, "save-then-quit wrote");
+
+  let qd = editor_new("", "x");
+  check(editor_apply(ref qd, test_key("y")) == ED_NONE, "dirty unnamed");
+  check(editor_apply(ref qd, test_ctrl(24)) == ED_NONE, "quit unnamed dirty");
+  check(editor_apply(ref qd, test_key("d")) == ED_QUIT, "discard quit");
+  check(!qd.dirty && qd.quit, "discard clears dirty");
+
+  let pr = editor_new("", "alpha");
+  check(editor_apply(ref pr, test_ctrl(23)) == ED_NONE, "search prompt open");
+  let psurf = surface_new(8, 50);
+  editor_render(ref pr, ref psurf);
+  let pterm = test_terminal(8, 50);
+  check(test_apply(ref pterm, surface_ansi(ref psurf)) > 0, "prompt frame");
+  let psnap = test_snapshot(ref pterm);
+  check(text_contains(psnap, "Search:"), "prompt label rendered");
+  check(editor_cursor_row(ref pr) == 7, "prompt cursor on status row");
+  check(editor_cursor_col(ref pr) == 8, "prompt cursor after label");
+  check(editor_apply(ref pr, test_event(TUI_KEY, TUI_ESC, "")) == ED_NONE,
+        "esc cancels prompt");
+  check(pr.prompt_kind == P_NONE, "prompt cancelled");
+
+  let rm_0 = fs_remove(tree + "/sub/c.txt");
+  let rm_1 = fs_remove(tree + "/a.txt");
+  let rm_2 = fs_remove(tree + "/b.txt");
+  let rm_3 = fs_remove(tree + "/new.txt");
+  let rm_4 = fs_remove(tree + "/q.txt");
+  let rm_5 = fs_remove(tree + "/sub");
+  let rm_6 = fs_remove(tree);
   print("ok");
 }

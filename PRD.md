@@ -1,6 +1,7 @@
 # nib — Product Requirements Document
 
-**Status:** draft, 2026-12-17  
+**Status:** v0.2.0 implemented (2026-12-17): M0, M1 and M3 landed; M2 parity
+gaps remain (CRLF/trailing-newline fidelity, native macOS/Windows PTY gates).
 **Name:** `nib` (product, binary, repository and package; renamed from
 `seed-editor` on 2026-12-17).  
 **One line:** a small, cross-platform terminal text editor for people who would
@@ -268,41 +269,45 @@ checks for macOS and Windows.
 
 - [x] Rename product/binary strings, build paths, tests, package metadata and
       repository/paths from `seed-editor` to `nib` (2026-12-17).
-- [ ] Tree model independent of the terminal: root/expand/collapse/selection/
+- [x] Tree model independent of the terminal: root/expand/collapse/selection/
       scroll, lazy `fs_list` + `stat` classification, sorted directories-first,
       ascending to parent root, unreadable/broken-entry errors.
-- [ ] Sidebar rendering/layout below header and above status bar, separator,
+- [x] Sidebar rendering/layout below header and above status bar, separator,
       root header, current-file highlight, `*` dirty marker, narrow full-width
       mode, focus indicator and sidebar key hints.
-- [ ] `Ctrl-T` toggle, focus handoff (`Esc`, Enter on file), buffer/cursor/
+- [x] `Ctrl-T` toggle, focus handoff (`Esc`, Enter on file), buffer/cursor/
       selection untouched by toggling; help overlay and status keys updated.
-- [ ] Manual `nib_DIR` browsing, `--help`, `--version`, non-TTY guard.
-- [ ] Tests: tree model unit tests with temp fixtures, layout/snapshot tests
-      for wide+narrow+scroll, Linux PTY smoke covering toggle/open/save/exit.
+- [x] Manual `nib_DIR` browsing, `--help`, `--version`, non-TTY guard.
+- [x] Tests: tree model unit tests with temp fixtures, layout/snapshot tests
+      for wide+narrow+scroll, Linux PTY smoke covering toggle/open/save/exit
+      (sidebar open/expand/open-file/hide added to `tests/pty_test.py`).
 - **Done when:** a user can launch `nib` in a directory, toggle the sidebar,
   expand folders, open a file, edit and save it with the same keys on Linux,
   and the tree model/snapshots pass without a PTY.
 
 ### M2 — Safe editing and cross-platform parity
 
-- [ ] Unsaved-changes prompt (`Save / Discard / Cancel`) on quit and on opening
+- [x] Unsaved-changes prompt (`Save / Discard / Cancel`) on quit and on opening
       another file from the sidebar; unnamed-buffer save path prompt with
-      overwrite confirmation.
+      overwrite confirmation (letters `s`/`d`/`c`; `y/n` for overwrite).
 - [ ] Line-ending and trailing-newline fidelity; binary/file-read diagnostics.
 - [ ] Native macOS PTY gate and Windows ConPTY gate for sidebar + editor;
       document console-without-VT behaviour; Windows path/root edge cases
       (drive root, UNC display) tested.
-- [ ] Terminal restoration on all signal/error paths verified on each target.
+- [ ] Terminal restoration on all signal/error paths verified on each target
+      (Linux PTY smoke including SIGTERM/SIGABRT is green).
 - **Done when:** the same sidebar/edit/save smoke passes natively on Linux,
   macOS and Windows, and dirty/open guards behave identically.
 
 ### M3 — Nano-table-stakes editing
 
-- [ ] Undo/redo (`Ctrl-Z`/`Ctrl-Y`) with a bounded history; selection/cursor
-      restore.
-- [ ] Incremental search (`Ctrl-W` or agreed key) with next/previous and
-      cancel; status hint.
-- [ ] Save-as / open path prompt reuse from M2.
+- [x] Undo/redo (`Ctrl-Z`/`Ctrl-Y`) with a bounded history (100 text
+      snapshots, one per edit event; cursor restored, not selection).
+- [x] Search prompt (`Ctrl-W`) with next-on-Enter, wrap and cancel; status
+      hint. Live incremental/reverse search remains future (see limits).
+- [x] Replace-all prompt (`Ctrl-R`): find, then replacement; count reported;
+      single-match/replace-next remains future.
+- [x] Save-as prompt (`Ctrl-O`) and unnamed-buffer path prompt reuse from M2.
 - [ ] Optional: mouse click to focus sidebar/select rows and double-click to
       open, only if it stays small and works on all three terminals.
 - **Done when:** the key map is complete in the help overlay and covered by
@@ -316,11 +321,11 @@ checks for macOS and Windows.
 - [x] Offline Unix installer tests (`tests/install_test.sh`) on `sh`/`dash`;
       PowerShell test pending a Windows runner.
 - [x] Publish release artifacts and `SHA256SUMS` for Linux x86-64, macOS
-      arm64/x86-64, Windows x86-64 (release `v0.1.0`, 2026-12-17; assets named
-      `nib-<target>`).
+      arm64/x86-64, Windows x86-64 (releases `v0.1.0` and `v0.2.0`, 2026-12-17;
+      assets named `nib-<target>`).
 - [x] README install docs: one-liners per platform, options and asset names;
       raw/release URLs point to `aerunti/nib`.
-- [x] Publish `v0.1.0` so the one-liners resolve; macOS/Windows assets are
+- [x] Publish `v0.2.0` so the one-liners resolve; macOS/Windows assets are
       cross-compiled and native gates remain on the M2 roadmap.
 - **Done when:** a fresh user on each platform installs `nib` into a directory
   of choice, can run `nib` from a new shell either through PATH or a link, and
@@ -344,12 +349,14 @@ checks for macOS and Windows.
 - **Unsaved-changes prompt** adds a modal input/focus state; it must not leak
   keys into the buffer and needs snapshot tests.
 - **Installer release assets:** the one-liners install from the latest release
-  tag (`v0.1.0`). New builds must publish all four target binaries and
+  tag (`v0.2.0`). New builds must publish all four target binaries and
   `SHA256SUMS`; macOS and Windows assets are cross-compiled until native M2
   gates run.
-- **Sidebar implementation:** the PRD specifies the file-tree sidebar and its
-  tests, but M1 code is still pending; showcase copy must not present the
-  sidebar as shipped until that milestone lands.
+- **Save fidelity:** save currently normalizes to LF with a trailing newline;
+  CRLF/trailing-newline preservation stays on M2 before presenting nib as a
+  byte-safe editor for arbitrary existing files.
+- **Sidebar breadth:** read-only navigation is shipped; file operations,
+  Windows drive switching, a watcher and mouse remain out of v1 (M5).
 
 ## 9. Acceptance scenarios
 

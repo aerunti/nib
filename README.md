@@ -35,7 +35,7 @@ directory (`--link-dir DIR` on Unix; `-LinkDir DIR` on Windows).
   same `NIB_*` environment variables; `irm ... | iex` runs with defaults, so
   download and run `tools/install.ps1` directly to pass flags.
 
-Release `v0.1.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
+Release `v0.2.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
 `nib-macos-x86_64`, `nib-windows-x86_64.exe` and `SHA256SUMS`; the one-liners
 above install from the latest release.
 
@@ -64,34 +64,71 @@ $SEEDC src/main.sd build/nib-macos-x64 macos-x86-64
 $SEEDC src/main.sd build/nib-windows.exe windows
 ```
 
+Usage: `nib [--help] [--version] [FILE|DIR]`. A directory argument opens the
+sidebar rooted there. A non-TTY stdin fails with a clear message instead of
+corrupting the terminal.
+
 ## Keys
 
-- arrows, Home, End: move the cursor
-- `Shift` + arrows/Home/End: select text; `Ctrl-C` copies selection
-- `Ctrl` + Left/Right: move by word; `Ctrl` + Up/Down: first/last line
-- `Ctrl` + Home/End: document start/end; add `Shift` to select
-- `Ctrl-V`: paste the internal clipboard (multi-line aware)
-- printable keys: insert text
-- Backspace / Delete: delete text
-- Enter: split line
-- `Ctrl-S`: save
-- `Ctrl-G`: toggle help overlay
-- `Ctrl-X`: quit
+Editing:
 
-The status bar shows the file name, a `*` when there are unsaved changes, the
-cursor position and the key hints.
+- arrows, Home, End: move the cursor; `Ctrl` + Left/Right by word;
+  `Ctrl` + Up/Down first/last line; `Ctrl` + Home/End document start/end
+- `Shift` + movement: select text; `Ctrl-C` copies selection; editing or
+  Backspace/Delete replaces it
+- `Ctrl-V`: paste the internal clipboard (multi-line aware); terminal paste
+  works too
+- printable keys: insert text; Enter: split line; Backspace/Delete: delete
+- `Ctrl-S`: save (prompts for a path when the buffer is unnamed)
+- `Ctrl-O`: Save As (prompt prefilled with the current path)
+- `Ctrl-W`: search prompt; Enter searches the next match and wraps
+- `Ctrl-R`: replace-all prompt (find, then replacement)
+- `Ctrl-Z` / `Ctrl-Y`: undo / redo (bounded history, one step per edit event)
+- `Ctrl-X`: quit; a dirty buffer asks `(s)ave (d)iscard (c)ancel`
+- `Ctrl-G`: toggle help overlay; `Esc` closes the overlay
+
+Sidebar explorer:
+
+- `Ctrl-T`: show/hide the left file tree; showing focuses it, hiding returns
+  focus to the editor
+- `Esc`: switch focus between a visible wide sidebar and the editor; in a
+  narrow terminal (`< 60` columns) the sidebar takes the whole body and `Esc`
+  hides it
+- Up/Down/Home/End/PageUp/PageDown: move; Right or Enter on a folder expands
+  or collapses; Enter on a file opens it into the editor
+- Left: collapse an open folder, move to the parent row, or ascend above the
+  root when already at the top level
+- directories sort before files, names bytewise; dotfiles are shown; listings
+  load lazily when a folder expands; no file watcher
+
+Prompts and dialogs:
+
+- Enter confirms the prompt; `Esc` cancels; `Ctrl-U` clears the prompt text
+- `Ctrl-O` / Save As asks `y/n` before overwriting an existing different file
+- opening another file or quitting with unsaved changes asks
+  `s save`, `d discard`, `c cancel`; saving an unnamed buffer continues into
+  the Save As prompt and then completes the pending action
+
+The status bar shows the file name, `*` when dirty, cursor position and hints;
+the header shows `nib 0.2` and, when open, the sidebar root path.
 
 ## Scope and limits
 
-- Line-oriented text buffer over `List[string]`; no undo, search, tabs or
-  syntax highlighting. Layout comes from `tui_layout`; the status bar and
-  help overlay come from `tui_widgets`.
+- Line-oriented text buffer over `List[string]`. Search is a case-sensitive
+  literal prompt (not incremental/live, no regex or reverse search); replace
+  replaces all occurrences (no single-match confirmation). Undo/redo stores
+  text snapshots per edit event (bounded to 100), not grouped word edits.
+- Save normalizes line endings to LF and writes a trailing newline; CRLF and
+  trailing-newline preservation are still open (`PRD.md` M2).
+- Sidebar is read-only navigation: no create/rename/delete/drag, no file
+  watcher, no Windows drive switcher, no mouse; the tree uses lazy `fs_list`
+  and `stat`.
+- No tabs, split panes, syntax highlighting, config file or system clipboard
+  (internal clipboard only; no OSC 52).
 - One column per Unicode scalar; CJK/emoji widths are not modeled yet.
-- The clipboard is internal to the editor (no system clipboard / OSC 52);
-  terminal paste of plain text still works.
 - Terminal restore is explicit on normal exit, handled I/O errors and caught
-  SIGINT/SIGTERM/SIGHUP on Linux (the event loop observes them through
-  `signalfd`). SIGSEGV/SIGABRT and native macOS/Windows signal guards remain
-  open in `roadmap_tui.md`.
-- Linux PTY smoke is executed here. macOS PTY and Windows ConPTY gates are
-  still pending, though all three targets cross-compile.
+  signals on Linux. Native macOS PTY and Windows ConPTY gates, and the
+  SIGSEGV/SIGABRT guard beyond the existing Linux signal path, remain open in
+  `PRD.md` M2 and `roadmap_tui.md`.
+- Linux PTY smoke (`tests/pty_test.py`) covers editing, save, restore,
+  `SIGTERM`/`SIGABRT`, and the sidebar open/expand/open-file/hide flow.
