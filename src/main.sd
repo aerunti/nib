@@ -34,7 +34,7 @@ fn nib_norm_path(p: string) -> string {
 }
 
 fn nib_usage() {
-  print("nib 0.4.0 — small nano-like terminal editor");
+  print("nib 0.5.0 — small nano-like terminal editor");
   print("");
   print("Usage: nib [--help] [--version] [FILE|DIR]");
   print("");
@@ -60,7 +60,7 @@ fn main() {
     arg_i = arg_i + 1;
   }
   if do_help { nib_usage(); return; }
-  if do_version { print("nib 0.4.0"); return; }
+  if do_version { print("nib 0.5.0"); return; }
   path = nib_norm_path(path);
   let is_dir = false;
   if len(path) > 0 && fs_is_dir(path) { is_dir = true; }

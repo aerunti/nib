@@ -1,8 +1,9 @@
 # nib — Product Requirements Document
 
-**Status:** v0.4.0 implemented (2026-12-17): M0, M1, M3 (live forward/reverse
-search, selection-restoring undo) and the M2 fidelity + native PTY/ConPTY
-gates landed. Remaining M2/M5 gaps are listed per milestone.
+**Status:** v0.5.0 implemented (2026-12-17): M0, M1, M3 (live forward/reverse
+search, selection-restoring undo), the M2 fidelity + native PTY/ConPTY gates,
+and the first M5 slice (sidebar new file/folder, rename, confirmed delete of
+files/empty folders) landed. Remaining gaps are listed per milestone.
 **Name:** `nib` (product, binary, repository and package; renamed from
 `seed-editor` on 2026-12-17).  
 **One line:** a small, cross-platform terminal text editor for people who would
@@ -333,10 +334,10 @@ checks for macOS and Windows.
       PowerShell test pending a Windows runner.
 - [x] Publish release artifacts and `SHA256SUMS` for Linux x86-64, macOS
       arm64/x86-64, Windows x86-64 (releases `v0.1.0`, `v0.2.0`, `v0.3.0`,
-      `v0.4.0`, 2026-12-17; assets named `nib-<target>`).
+      `v0.4.0`, `v0.5.0`, 2026-12-17; assets named `nib-<target>`).
 - [x] README install docs: one-liners per platform, options and asset names;
       raw/release URLs point to `aerunti/nib`.
-- [x] Publish `v0.4.0` so the one-liners resolve; macOS assets are ad-hoc
+- [x] Publish `v0.5.0` so the one-liners resolve; macOS assets are ad-hoc
       signed by the installer before the atomic rename.
 - [x] PowerShell installer exercised on the native Windows host against the
       published release (download, SHA-256, install, `--version`).
@@ -344,12 +345,23 @@ checks for macOS and Windows.
   of choice, can run `nib` from a new shell either through PATH or a link, and
   a corrupted download leaves the previous version intact.
 
-### M5 — Later / not committed
+### M5 — Sidebar file operations and later work
 
-- Sidebar file operations (new file/folder, rename, delete with confirmation),
-  drive/root picker on Windows, file-watcher refresh, per-directory expansion
-  memory across runs, syntax highlighting, config file. Each needs a real
-  consumer and its own scope; none block M1–M4.
+- [x] Sidebar new file (`n`) and new folder (`m`) in the selected folder or
+      selected file's parent; single-component names only, existing targets
+      refused, new entry expanded/selected in the tree.
+- [x] Rename (`r`) selected entry with prefilled name; refuses invalid/duplicate
+      names; updates the open buffer path and expanded subtree paths.
+- [x] Delete (`d`) with `y/n` confirmation: files and empty folders are
+      removed; non-empty folders fail with a message (no recursion, so
+      symlinked dirs are not followed); deleting the current file clears the
+      buffer; tree reloads and detail message reports the result.
+- [x] Unit tests for create/reject/duplicate/rename/delete/cancel/non-empty
+      folder/current-buffer updates.
+- [ ] Recursive folder delete with safe symlink handling, move/copy, drive/root
+      picker on Windows, file-watcher refresh, per-directory expansion memory
+      across runs, syntax highlighting, config file. Each needs a real consumer
+      and its own scope.
 
 ## 8. Risks and open questions
 
@@ -362,7 +374,7 @@ checks for macOS and Windows.
 - **Unsaved-changes prompt** adds a modal input/focus state; it must not leak
   keys into the buffer and needs snapshot tests.
 - **Installer release assets:** the one-liners install from the latest release
-  tag (`v0.4.0`). New builds must publish all four target binaries and
+  tag (`v0.5.0`). New builds must publish all four target binaries and
   `SHA256SUMS`; macOS arm64 assets need the installer's ad-hoc signing step.
 - **Save fidelity:** LF/CRLF and trailing-newline state are preserved for
   ordinary LF/CRLF files; mixed line endings collapse to CRLF. Windows

@@ -21,6 +21,10 @@ pub const P_REPLACE_WITH = 4;
 pub const P_CONFIRM_QUIT = 5;
 pub const P_CONFIRM_OPEN = 6;
 pub const P_CONFIRM_OVERWRITE = 7;
+pub const P_NEW_FILE = 8;
+pub const P_NEW_FOLDER = 9;
+pub const P_RENAME = 10;
+pub const P_CONFIRM_DELETE = 11;
 
 const ED_HISTORY_MAX = 100;
 
@@ -1215,6 +1219,110 @@ fn ed_load_file(ref e: Editor, path: string) -> bool {
   }
 }
 
+fn ed_starts_with(text: string, prefix: string) -> bool {
+  if len(prefix) > len(text) { return false; }
+  let i = 0;
+  while i < len(prefix) {
+    if byte_at(text, i) != byte_at(prefix, i) { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn ed_path_under(base: string, path: string) -> bool {
+  if path == base { return true; }
+  return ed_starts_with(path, base + "/");
+}
+
+fn ed_valid_name(name: string) -> bool {
+  if len(name) == 0 { return false; }
+  if name == "." || name == ".." { return false; }
+  let i = 0;
+  while i < len(name) {
+    let b = int(byte_at(name, i));
+    if b == 47 || b == 92 || b == 0 { return false; }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn ed_side_selected_dir(ref e: Editor) -> string {
+  let paths = e.side_paths;
+  if len(paths) == 0 || e.side_sel < 0 || e.side_sel >= len(paths) {
+    return e.side_root;
+  }
+  let dirs = e.side_dirs;
+  if dirs[e.side_sel] == 1 { return paths[e.side_sel]; }
+  let parent = fs_parent(paths[e.side_sel]);
+  if len(parent) == 0 { return e.side_root; }
+  return parent;
+}
+
+fn ed_side_expand_path(ref e: Editor, dir: string) {
+  let exp = e.side_expanded;
+  if ed_exp_has(exp, dir) { return; }
+  push(ref exp, dir);
+  e.side_expanded = exp;
+}
+
+fn ed_side_after_rename(ref e: Editor, oldp: string, newp: string) {
+  if len(e.path) > 0 && ed_path_under(oldp, e.path) {
+    if e.path == oldp {
+      e.path = newp;
+    } else {
+      e.path = newp + e.path[len(oldp) .. len(e.path)];
+    }
+  }
+  let exp = e.side_expanded;
+  let out = List[string]();
+  let i = 0;
+  while i < len(exp) {
+    let p = exp[i];
+    if p == oldp {
+      push(ref out, newp);
+    } else if ed_path_under(oldp, p) {
+      push(ref out, newp + p[len(oldp) .. len(p)]);
+    } else {
+      push(ref out, p);
+    }
+    i = i + 1;
+  }
+  e.side_expanded = out;
+  ed_side_reload(ref e);
+  let at = ed_side_index_of(ref e, newp);
+  if at >= 0 { e.side_sel = at; }
+}
+
+fn ed_side_delete(ref e: Editor, target: string) {
+  let was_current = len(e.path) > 0 && ed_path_under(target, e.path);
+  let rc = fs_remove(target);
+  if rc != 0 {
+    e.message = "delete failed (folders must be empty): " + target;
+    return;
+  }
+  if was_current {
+    e.path = "";
+    e.lines = ed_split("");
+    e.row = 0;
+    e.col = 0;
+    e.scroll = 0;
+    e.dirty = false;
+    e.sel_active = false;
+    e.clip = "";
+    ed_reset_history(ref e);
+  }
+  let exp = e.side_expanded;
+  let out = List[string]();
+  let i = 0;
+  while i < len(exp) {
+    if !ed_path_under(target, exp[i]) { push(ref out, exp[i]); }
+    i = i + 1;
+  }
+  e.side_expanded = out;
+  ed_side_reload(ref e);
+  e.message = "deleted " + target;
+}
+
 fn ed_request_open(ref e: Editor, path: string) {
   if e.dirty {
     e.prompt_kind = P_CONFIRM_OPEN;
@@ -1289,6 +1397,33 @@ fn ed_side_key(ref e: Editor, ev: TuiEvent) -> int {
     }
     return ED_NONE;
   }
+  if len(ev.text) > 0 {
+    let key = ev.text;
+    if key == "n" {
+      e.prompt_kind = P_NEW_FILE;
+      e.prompt_text = "";
+      e.prompt_target = ed_side_selected_dir(ref e);
+      return ED_NONE;
+    }
+    if key == "m" {
+      e.prompt_kind = P_NEW_FOLDER;
+      e.prompt_text = "";
+      e.prompt_target = ed_side_selected_dir(ref e);
+      return ED_NONE;
+    }
+    if key == "r" && n > 0 {
+      let target = paths[e.side_sel];
+      e.prompt_kind = P_RENAME;
+      e.prompt_target = target;
+      e.prompt_text = fs_name(target);
+      return ED_NONE;
+    }
+    if key == "d" && n > 0 {
+      e.prompt_kind = P_CONFIRM_DELETE;
+      e.prompt_target = paths[e.side_sel];
+      return ED_NONE;
+    }
+  }
   return ED_NONE;
 }
 
@@ -1315,6 +1450,12 @@ fn ed_prompt_line(ref e: Editor) -> string {
   if e.prompt_kind == P_CONFIRM_OVERWRITE {
     return e.prompt_target + " exists. Overwrite? (y/n)";
   }
+  if e.prompt_kind == P_CONFIRM_DELETE {
+    return "Delete " + e.prompt_target + "? (y/n)";
+  }
+  if e.prompt_kind == P_NEW_FILE { return "New file: " + e.prompt_text; }
+  if e.prompt_kind == P_NEW_FOLDER { return "New folder: " + e.prompt_text; }
+  if e.prompt_kind == P_RENAME { return "Rename: " + e.prompt_text; }
   return "";
 }
 
@@ -1330,6 +1471,11 @@ fn ed_prompt_hint(ref e: Editor) -> string {
     return "s save  d discard  c cancel";
   }
   if e.prompt_kind == P_CONFIRM_OVERWRITE { return "y overwrite  n cancel"; }
+  if e.prompt_kind == P_CONFIRM_DELETE { return "y delete  n cancel"; }
+  if e.prompt_kind == P_NEW_FILE || e.prompt_kind == P_NEW_FOLDER ||
+     e.prompt_kind == P_RENAME {
+    return "Enter confirm  Esc cancel  Ctrl-U clear";
+  }
   return "";
 }
 
@@ -1440,10 +1586,87 @@ fn ed_confirm_key(ref e: Editor, ch: string) -> int {
     }
     return ED_NONE;
   }
+  if e.prompt_kind == P_CONFIRM_DELETE {
+    if ch == "y" || ch == "Y" {
+      let target = e.prompt_target;
+      ed_clear_prompt_state(ref e);
+      ed_side_delete(ref e, target);
+      return ED_NONE;
+    }
+    if ch == "n" || ch == "N" || ch == "c" || ch == "C" {
+      ed_clear_prompt_state(ref e);
+      e.message = "cancelled";
+      return ED_NONE;
+    }
+    return ED_NONE;
+  }
   return ED_NONE;
 }
 
 fn ed_prompt_submit(ref e: Editor) -> int {
+  if e.prompt_kind == P_NEW_FILE || e.prompt_kind == P_NEW_FOLDER ||
+     e.prompt_kind == P_RENAME {
+    let kind = e.prompt_kind;
+    let name = e.prompt_text;
+    let base = e.prompt_target;
+    if !ed_valid_name(name) {
+      ed_clear_prompt_state(ref e);
+      e.message = "invalid name (no / \\ or dot entries)";
+      return ED_NONE;
+    }
+    if kind == P_RENAME {
+      let target = fs_join(fs_parent(base), name);
+      if target == base {
+        ed_clear_prompt_state(ref e);
+        e.message = "name unchanged";
+        return ED_NONE;
+      }
+      if file_exists(target) || fs_is_dir(target) {
+        ed_clear_prompt_state(ref e);
+        e.message = "already exists: " + target;
+        return ED_NONE;
+      }
+      if fs_rename(base, target) != 0 {
+        ed_clear_prompt_state(ref e);
+        e.message = "rename failed: " + base;
+        return ED_NONE;
+      }
+      ed_clear_prompt_state(ref e);
+      ed_side_after_rename(ref e, base, target);
+      e.message = "renamed to " + target;
+      return ED_NONE;
+    }
+    let target = fs_join(base, name);
+    ed_clear_prompt_state(ref e);
+    if file_exists(target) || fs_is_dir(target) {
+      e.message = "already exists: " + target;
+      return ED_NONE;
+    }
+    if kind == P_NEW_FOLDER {
+      if fs_mkdir(target) != 0 {
+        e.message = "mkdir failed: " + target;
+        return ED_NONE;
+      }
+    } else {
+      match fs_write_text(target, "") {
+        Result.Ok(n) => {}
+        Result.Err(err) => {
+          e.message = "create failed: " + err;
+          return ED_NONE;
+        }
+      }
+    }
+    ed_side_expand_path(ref e, base);
+    ed_side_reload(ref e);
+    let at = ed_side_index_of(ref e, target);
+    if at >= 0 { e.side_sel = at; }
+    if kind == P_NEW_FOLDER {
+      e.message = "created folder " + target;
+    } else {
+      e.message = "created " + target;
+    }
+    return ED_NONE;
+  }
   if e.prompt_kind == P_SAVE_AS {
     let target = e.prompt_text;
     if len(target) == 0 {
@@ -1523,7 +1746,8 @@ fn ed_prompt_submit(ref e: Editor) -> int {
 fn ed_prompt_apply(ref e: Editor, ev: TuiEvent) -> int {
   if ev.kind == TUI_PASTE_TEXT {
     if e.prompt_kind == P_CONFIRM_QUIT || e.prompt_kind == P_CONFIRM_OPEN ||
-       e.prompt_kind == P_CONFIRM_OVERWRITE {
+       e.prompt_kind == P_CONFIRM_OVERWRITE ||
+       e.prompt_kind == P_CONFIRM_DELETE {
       return ED_NONE;
     }
     e.prompt_text = e.prompt_text + ev.text;
@@ -1532,7 +1756,8 @@ fn ed_prompt_apply(ref e: Editor, ev: TuiEvent) -> int {
   if ev.kind == TUI_CTRL {
     let confirm = e.prompt_kind == P_CONFIRM_QUIT ||
                   e.prompt_kind == P_CONFIRM_OPEN ||
-                  e.prompt_kind == P_CONFIRM_OVERWRITE;
+                  e.prompt_kind == P_CONFIRM_OVERWRITE ||
+                  e.prompt_kind == P_CONFIRM_DELETE;
     if e.prompt_kind == P_SEARCH {
       if ev.code == 16 {
         e.search_backward = true;
@@ -1565,7 +1790,8 @@ fn ed_prompt_apply(ref e: Editor, ev: TuiEvent) -> int {
     }
     let confirm = e.prompt_kind == P_CONFIRM_QUIT ||
                   e.prompt_kind == P_CONFIRM_OPEN ||
-                  e.prompt_kind == P_CONFIRM_OVERWRITE;
+                  e.prompt_kind == P_CONFIRM_OVERWRITE ||
+                  e.prompt_kind == P_CONFIRM_DELETE;
     if confirm {
       if len(ev.text) > 0 { return ed_confirm_key(ref e, ev.text); }
       return ED_NONE;
@@ -1886,9 +2112,9 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
   }
   if e.side_show && len(e.side_root) > 0 {
     surface_write(ref surface, header.y, header.x,
-                  "nib 0.4  " + e.side_root, TS_BOLD);
+                  "nib 0.5  " + e.side_root, TS_BOLD);
   } else {
-    surface_write(ref surface, header.y, header.x, "nib 0.4", TS_BOLD);
+    surface_write(ref surface, header.y, header.x, "nib 0.5", TS_BOLD);
   }
   editor_update_scroll(ref e, body.h);
 
@@ -1975,7 +2201,7 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
     let hint = ed_prompt_hint(ref e);
     widget_status_bar(ref surface, status_area, prompt, hint, TS_INVERSE);
   } else if e.side_show && e.side_focus {
-    let right = "Enter open  Left up  Esc edit  Ctrl-T hide  " + e.message;
+    let right = "Enter open n new m dir r ren d del Esc edit  " + e.message;
     widget_status_bar(ref surface, status_area, "Explorer", right, TS_INVERSE);
   } else {
     let name = e.path;
@@ -1996,7 +2222,7 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
     push(ref help_lines, "Ctrl-W live search  Ctrl-R replace  Ctrl-Z undo  Ctrl-Y redo");
     push(ref help_lines, "Ctrl-T sidebar  Esc focus  Arrows move  Home/End");
     push(ref help_lines, "Shift+Arrows select  Ctrl-C copy  Ctrl-V paste");
-    push(ref help_lines, "Sidebar: Enter open  Right expand  Left collapse/up");
+    push(ref help_lines, "Sidebar: Enter open Right expand Left up n new m dir r ren d del");
     push(ref help_lines, "Ctrl+Arrows word/line  Backspace Delete Enter");
     push(ref help_lines, "Search: Ctrl-N next Ctrl-P prev  Enter accept Esc cancel");
     let width = cols - 4;

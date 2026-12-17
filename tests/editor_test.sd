@@ -7,6 +7,24 @@ fn check(ok: bool, msg: string) {
   if !ok { die("editor test failed: " + msg); }
 }
 
+fn names_has(items: List[string], value: string) -> bool {
+  let i = 0;
+  while i < len(items) {
+    if items[i] == value { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn names_index(items: List[string], value: string) -> int {
+  let i = 0;
+  while i < len(items) {
+    if items[i] == value { return i; }
+    i = i + 1;
+  }
+  return 0 - 1;
+}
+
 fn main() {
   let path = "editor_test_out.txt";
   let e = editor_new(path, "hello\nworld");
@@ -155,6 +173,11 @@ fn main() {
   let ignored_4c = fs_remove(tree + "/lf.txt");
   let ignored_5 = fs_remove(tree + "/sub");
   let ignored_6 = fs_remove(tree);
+  let ignored_7 = fs_remove(tree + "/d.txt");
+  let ignored_8 = fs_remove(tree + "/fresh");
+  let ignored_9 = fs_remove(tree + "/renamed");
+  let ignored_10 = fs_remove(tree + "/mv.txt");
+  let ignored_11 = fs_remove(tree + "/mv2.txt");
   let made_root = fs_mkdir(tree);
   let made_sub = fs_mkdir(tree + "/sub");
   write_file(tree + "/a.txt", "A");
@@ -462,6 +485,96 @@ fn main() {
   check(editor_apply(ref pr, test_event(TUI_KEY, TUI_ESC, "")) == ED_NONE,
         "esc cancels prompt");
   check(pr.prompt_kind == P_NONE, "prompt cancelled");
+
+  // sidebar file operations: create, mkdir, rename, delete with confirmation
+  let op = editor_new("", "");
+  op.side_root = tree;
+  editor_sidebar_start(ref op);
+  op.side_sel = names_index(op.side_names, "a.txt");
+  check(editor_apply(ref op, test_key("n")) == ED_NONE, "n new file prompt");
+  check(op.prompt_kind == P_NEW_FILE && op.prompt_target == tree,
+        "new file base directory");
+  check(editor_apply(ref op, test_key("d.txt")) == ED_NONE, "type new file");
+  check(editor_apply(ref op, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit new file");
+  check(file_exists(tree + "/d.txt") && read_file(tree + "/d.txt") == "",
+        "new file created empty");
+  check(names_has(op.side_names, "d.txt") &&
+        op.side_names[op.side_sel] == "d.txt", "new file shown and selected");
+  check(editor_apply(ref op, test_key("m")) == ED_NONE, "m new folder prompt");
+  check(op.prompt_kind == P_NEW_FOLDER, "new folder prompt kind");
+  check(editor_apply(ref op, test_key("fresh")) == ED_NONE, "type folder");
+  check(editor_apply(ref op, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit new folder");
+  check(fs_is_dir(tree + "/fresh") && op.side_names[op.side_sel] == "fresh",
+        "new folder created and selected");
+  check(editor_apply(ref op, test_key("r")) == ED_NONE, "r rename prompt");
+  check(op.prompt_kind == P_RENAME && op.prompt_text == "fresh",
+        "rename prefilled with name");
+  check(editor_apply(ref op, test_ctrl(21)) == ED_NONE, "clear rename prompt");
+  check(editor_apply(ref op, test_key("renamed")) == ED_NONE, "type renamed");
+  check(editor_apply(ref op, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit rename");
+  check(!fs_is_dir(tree + "/fresh") && fs_is_dir(tree + "/renamed"),
+        "folder renamed on disk");
+  check(names_has(op.side_names, "renamed") &&
+        op.side_names[op.side_sel] == "renamed", "renamed folder selected");
+  check(editor_apply(ref op, test_key("n")) == ED_NONE, "n invalid prompt");
+  check(editor_apply(ref op, test_key("../x")) == ED_NONE, "type invalid name");
+  check(editor_apply(ref op, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit invalid name");
+  check(op.prompt_kind == P_NONE && text_contains(op.message, "invalid name"),
+        "invalid name rejected");
+  op.side_sel = names_index(op.side_names, "a.txt");
+  check(editor_apply(ref op, test_key("n")) == ED_NONE, "n duplicate prompt");
+  check(editor_apply(ref op, test_key("a.txt")) == ED_NONE, "type existing");
+  check(editor_apply(ref op, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit duplicate");
+  check(text_contains(op.message, "already exists"), "duplicate rejected");
+  op.side_sel = names_index(op.side_names, "d.txt");
+  check(editor_apply(ref op, test_key("d")) == ED_NONE, "d delete prompt");
+  check(op.prompt_kind == P_CONFIRM_DELETE, "delete confirm prompt");
+  check(editor_apply(ref op, test_key("n")) == ED_NONE, "cancel delete");
+  check(file_exists(tree + "/d.txt"), "cancelled delete keeps file");
+  check(editor_apply(ref op, test_key("d")) == ED_NONE, "d delete again");
+  check(editor_apply(ref op, test_key("y")) == ED_NONE, "confirm delete");
+  check(!file_exists(tree + "/d.txt") && !names_has(op.side_names, "d.txt"),
+        "file deleted");
+  op.side_sel = names_index(op.side_names, "sub");
+  check(editor_apply(ref op, test_key("d")) == ED_NONE, "delete sub prompt");
+  check(editor_apply(ref op, test_key("y")) == ED_NONE, "confirm delete sub");
+  check(fs_is_dir(tree + "/sub") && file_exists(tree + "/sub/c.txt") &&
+        text_contains(op.message, "delete failed"),
+        "non-empty folder delete refused");
+  op.side_sel = names_index(op.side_names, "renamed");
+  check(editor_apply(ref op, test_key("d")) == ED_NONE, "delete renamed prompt");
+  check(editor_apply(ref op, test_key("y")) == ED_NONE, "confirm delete renamed");
+  check(!fs_is_dir(tree + "/renamed"), "empty folder deleted");
+
+  write_file(tree + "/mv.txt", "M");
+  let rn = editor_new(tree + "/mv.txt", "M");
+  rn.side_root = tree;
+  editor_sidebar_start(ref rn);
+  check(rn.side_names[rn.side_sel] == "mv.txt", "mv selected in tree");
+  check(editor_apply(ref rn, test_key("r")) == ED_NONE, "rename open prompt");
+  check(editor_apply(ref rn, test_ctrl(21)) == ED_NONE, "clear mv prompt");
+  check(editor_apply(ref rn, test_key("mv2.txt")) == ED_NONE, "type mv2");
+  check(editor_apply(ref rn, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit mv rename");
+  check(file_exists(tree + "/mv2.txt") && !file_exists(tree + "/mv.txt"),
+        "open file renamed on disk");
+  check(rn.path == tree + "/mv2.txt" && editor_text(ref rn) == "M",
+        "open buffer path updated by rename");
+  check(rn.side_names[rn.side_sel] == "mv2.txt", "renamed open file selected");
+
+  let dc = editor_new(tree + "/mv2.txt", "M");
+  dc.side_root = tree;
+  editor_sidebar_start(ref dc);
+  check(editor_apply(ref dc, test_key("d")) == ED_NONE, "delete open prompt");
+  check(editor_apply(ref dc, test_key("y")) == ED_NONE, "delete open confirm");
+  check(!file_exists(tree + "/mv2.txt") && dc.path == "" &&
+        editor_text(ref dc) == "" && !dc.dirty,
+        "deleting current file resets buffer");
 
   let rm_0 = fs_remove(tree + "/sub/c.txt");
   let rm_1 = fs_remove(tree + "/a.txt");

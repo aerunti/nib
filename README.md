@@ -35,7 +35,7 @@ directory (`--link-dir DIR` on Unix; `-LinkDir DIR` on Windows).
   same `NIB_*` environment variables; `irm ... | iex` runs with defaults, so
   download and run `tools/install.ps1` directly to pass flags.
 
-Release `v0.4.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
+Release `v0.5.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
 `nib-macos-x86_64`, `nib-windows-x86_64.exe` and `SHA256SUMS`; the one-liners
 above install from the latest release. On macOS the installer applies an
 ad-hoc `codesign --force --sign -` to the staged binary (Apple Silicon refuses
@@ -103,6 +103,12 @@ Sidebar explorer:
   or collapses; Enter on a file opens it into the editor
 - Left: collapse an open folder, move to the parent row, or ascend above the
   root when already at the top level
+- `n`: new empty file in the selected folder (or the selected file's parent);
+  `m`: new folder in the same place; `r`: rename the selected entry; `d`:
+  delete the selected entry after `y/n` confirmation (files and empty folders
+  only). Names are single components (no `/` or `\`), existing targets are
+  refused, renaming the open file/folder updates the buffer path and expanded
+  tree entries, and deleting the open file clears the buffer.
 - directories sort before files, names bytewise; dotfiles are shown; listings
   load lazily when a folder expands; no file watcher
 
@@ -116,7 +122,7 @@ Prompts and dialogs:
   the Save As prompt and then completes the pending action
 
 The status bar shows the file name, `*` when dirty, cursor position and hints;
-the header shows `nib 0.4` and, when open, the sidebar root path.
+the header shows `nib 0.5` and, when open, the sidebar root path.
 
 ## Scope and limits
 
@@ -130,10 +136,13 @@ the header shows `nib 0.4` and, when open, the sidebar root path.
   newline. Files containing NUL bytes are refused as binary; open errors are
   reported instead of silently truncating. Mixed CRLF/LF files normalize to
   CRLF on save.
-- Sidebar is read-only navigation: no create/rename/delete/drag, no file
-  watcher, no Windows drive switcher, no mouse; the tree uses lazy `fs_list`
-  and `stat`. Backslash command-line paths are normalized on Windows; drive
-  roots/UNC paths are not deeply exercised yet.
+- Sidebar supports new file, new folder, rename and confirmed delete of files
+  or empty folders; recursive folder delete, move/copy, drag, a file watcher,
+  Windows drive switcher and mouse are not implemented. The tree uses lazy
+  `fs_list`/`stat`. Backslash command-line paths are normalized on Windows;
+  drive roots/UNC paths are not deeply exercised yet. Deleting a folder that
+  is not empty fails and reports the error instead of recursing (avoids
+  following symlinked directories through `stat`).
 - No tabs, split panes, syntax highlighting, config file or system clipboard
   (internal clipboard only; no OSC 52).
 - One column per Unicode scalar; CJK/emoji widths are not modeled yet.
