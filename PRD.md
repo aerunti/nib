@@ -3,9 +3,10 @@
 **Status:** v0.6.0 implemented (2026-12-17): M0–M5 feature items are
 implemented, including live forward/reverse search, selection-restoring undo,
 mouse, recursive sidebar delete, copy/cut/paste, root picker, polling refresh,
-per-root expansion state, config file and basic syntax highlighting. Explicit
-accepted limits (SIGSEGV guard, non-VT consoles, regex/single-replace, undo
-grouping) are recorded in the risks/limits sections.
+per-root expansion state, config file, basic syntax highlighting, Linux
+SIGSEGV/SIGBUS terminal-restore guard, and clean non-VT console refusal.
+One explicit decision remains: macOS/Windows hard-fault signal guard needs a
+seed-lang runtime slice and user acceptance.
 **Name:** `nib` (product, binary, repository and package; renamed from
 `seed-editor` on 2026-12-17).  
 **One line:** a small, cross-platform terminal text editor for people who would
@@ -305,9 +306,15 @@ checks for macOS and Windows.
       paths (Linux SIGTERM/SIGABRT).
 - [x] Windows drive-root/UNC path normalization and root picker prompt (`g`,
       accepts `C:/` and `//server/share`); legacy non-VT console startup is
-      documented unsupported and fails with a terminal error.
-- Accepted runtime limit: the PTY backend catches HUP/INT/TERM/ABRT; SIGSEGV/
-      SIGBUS guard is outside nib's signal handling (see risks).
+      refused before raw mode by the Windows pty backend (modes restored,
+      `terminal required` error; no ANSI garbage).
+- [x] Linux PTY fatal-signal guard: signalfd mask extended to SIGSEGV/SIGBUS;
+      `tests/pty_test.py` exercises `--abort`/`--segv`/`--bus` and verifies
+      alt-screen/cursor restoration and clean exit.
+- [ ] **Open decision — explicit user acceptance needed:** macOS kqueue
+      `EVFILT_SIGNAL` catches HUP/INT/TERM/ABRT but not synchronous SIGSEGV/
+      SIGBUS, and Windows needs a VEH/SEH runtime handler; nib cannot install
+      those in Seed without a seed-lang runtime signal-handler slice.
 - **Done when:** the same sidebar/edit/save smoke passes natively on Linux,
   macOS and Windows, and dirty/open guards behave identically.
 
@@ -401,9 +408,11 @@ checks for macOS and Windows.
   dereferences symlinks and stops at depth 32, and failed copies are not
   rolled back. Delete unlinks non-directory entries first, protecting against
   symlinked directory escape.
-- **Accepted runtime/editor limits:** PTY signal handling covers HUP/INT/TERM/
-  ABRT (no SIGSEGV/SIGBUS guard); legacy non-VT Windows consoles unsupported;
-  no regex/case-folding search, single replace, undo word grouping, tabs or
+- **Runtime/editor limits:** PTY signal handling covers HUP/INT/TERM/ABRT on
+  all POSIX targets and additionally SIGSEGV/SIGBUS on Linux; macOS/Windows
+  hard-fault restoration needs runtime signal support and awaits explicit
+  acceptance; legacy non-VT Windows consoles are refused cleanly; no
+  regex/case-folding search, single replace, undo word grouping, tabs or
   system clipboard. Copy/delete operations are not transactional.
 
 ## 9. Acceptance scenarios

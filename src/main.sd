@@ -47,6 +47,7 @@ fn nib_usage() {
 fn main() {
   let argv = args();
   let do_abort = false;
+  let crash_sig = 0;
   let do_help = false;
   let do_version = false;
   let path = "";
@@ -54,6 +55,8 @@ fn main() {
   while arg_i < len(argv) {
     let a = get(ref argv, arg_i);
     if a == "--abort" { do_abort = true; }
+    else if a == "--segv" { crash_sig = 11; }
+    else if a == "--bus" { crash_sig = 7; }
     else if a == "--help" || a == "-h" { do_help = true; }
     else if a == "--version" { do_version = true; }
     else if len(path) == 0 { path = a; }
@@ -113,6 +116,15 @@ fn main() {
       raised = syscall(62, pid, 6, 0, 0, 0, 0);
     }
     let ignored_raise = raised;
+  }
+  if crash_sig != 0 {
+    let pid = 0;
+    let raised = 0;
+    unsafe {
+      pid = syscall(39, 0, 0, 0, 0, 0, 0);
+      raised = syscall(62, pid, crash_sig, 0, 0, 0, 0);
+    }
+    let ignored_crash = raised;
   }
   let running = true;
   while running {

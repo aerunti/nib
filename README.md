@@ -161,13 +161,17 @@ the header shows `nib 0.6` and, when open, the sidebar root path.
   OSC 52).
 - One column per Unicode scalar; CJK/emoji widths are not modeled yet.
 - Terminal restore is explicit on normal exit, handled I/O errors and caught
-  signals. Native PTY/ConPTY coverage exists on Linux, macOS arm64/x86-64 and
-  Windows x86-64; legacy Windows consoles without VT/ConPTY are unsupported
-  and reported at terminal startup.
-- Accepted runtime limits: the PTY backend catches HUP/INT/TERM/ABRT, not
-  SIGSEGV/SIGBUS; a hard segfault can leave the terminal in raw/alt-screen
-  mode until reset. Copy/delete failures are reported by status message;
-  partial copies are not rolled back.
+  signals. Linux PTY blocks/catches SIGHUP/SIGINT/SIGTERM/SIGABRT plus
+  SIGSEGV/SIGBUS via `signalfd` (restores the terminal and exits cleanly).
+  macOS catches HUP/INT/TERM/ABRT via kqueue; hardware faults (SIGSEGV/SIGBUS)
+  on macOS and native crash handling on Windows need a runtime-level guard
+  that kqueue/Console API cannot provide — pending explicit acceptance or a
+  seed-lang runtime signal-handler slice. Windows legacy consoles without
+  VT/ConPTY are rejected before raw mode (`pty_backend_open` restores modes
+  and returns an error; the editor reports `terminal required`), so ANSI bytes
+  are not written into non-VT consoles.
+- Copy/delete failures are reported by status message; partial copies are not
+  rolled back.
 - `tests/pty_test.py` (Linux/macOS) and `tests/conpty_test.py` (Windows) cover
   editing, save, restore, signals where available, and the sidebar
   open/expand/open-file/hide flow; `tests/editor_test.sd` covers CRLF/trailing

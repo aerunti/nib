@@ -124,8 +124,15 @@ def main():
     os.unlink(path)
     if not sigterm_case(binary):
         ok = False
-    if not abort_case(binary):
+    if not abort_case(binary, "--abort"):
         ok = False
+    # Synchronous fault guard is implemented via signalfd on Linux only;
+    # macOS kqueue EVFILT_SIGNAL does not receive hardware faults.
+    if sys.platform.startswith("linux"):
+        if not abort_case(binary, "--segv"):
+            ok = False
+        if not abort_case(binary, "--bus"):
+            ok = False
     if not feature_case(binary):
         ok = False
     if not sidebar_case(binary):
@@ -229,13 +236,13 @@ def feature_case(binary):
     return ok
 
 
-def abort_case(binary):
-    """SIGABRT is caught through signalfd/EVFILT_SIGNAL and restored."""
+def abort_case(binary, flag="--abort"):
+    """Fatal signal path is caught through signalfd/EVFILT_SIGNAL and restored."""
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ,
                     struct.pack("HHHH", 12, 60, 0, 0))
-        os.execv(binary, [binary, "--abort"])
+        os.execv(binary, [binary, flag])
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 60, 0, 0))
     out = b""
 
@@ -268,13 +275,13 @@ def abort_case(binary):
 
     ok = True
     if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-        print("FAIL: SIGABRT did not produce a clean exit: %r" % status)
+        print("FAIL: %s did not produce a clean exit: %r" % (flag, status))
         ok = False
     if b"\x1b[?1049h" not in out or b"\x1b[?1049l" not in out:
-        print("FAIL: alt screen was not restored after SIGABRT")
+        print("FAIL: alt screen was not restored after %s" % flag)
         ok = False
     if b"\x1b[?25l" not in out or b"\x1b[?25h" not in out:
-        print("FAIL: cursor was not restored after SIGABRT")
+        print("FAIL: cursor was not restored after %s" % flag)
         ok = False
     return ok
 
