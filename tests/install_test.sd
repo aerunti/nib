@@ -1,0 +1,425 @@
+// install_test.sd — offline tests for tools/install.sd using file:// releases
+// (replaces tests/install_test.sh).
+
+import "std.os";
+import "../../../seed-libs/fs/src/fs.sd";
+import "../../../seed-libs/process/src/process.sd";
+import "../../../seed-libs/text/src/text.sd";
+import "../../../seed-libs/crypto/src/crypto.sd";
+
+let G_ROOT = "";
+
+fn slash(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 92 { append_u8(ref out, 47); } else { append_u8(ref out, b); }
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn path_join(a: string, b: string) -> string {
+  if len(a) == 0 { return b; }
+  if byte_at(a, len(a) - 1) == 47 { return a + b; }
+  return a + "/" + b;
+}
+
+fn parent(path: string) -> string {
+  let v = path;
+  if len(v) > 1 && byte_at(v, len(v) - 1) == 47 { v = v[0 .. len(v) - 1]; }
+  let i = len(v) - 1;
+  while i >= 0 && byte_at(v, i) != 47 { i = i - 1; }
+  if i < 0 { return ""; }
+  if i == 0 { return "/"; }
+  return v[0 .. i];
+}
+
+fn rm_rf(path: string) -> int {
+  if !file_exists(path) { return 0; }
+  if fs_is_dir(path) {
+    match fs_list(path) {
+      Result.Ok(names) => {
+        let i = 0;
+        while i < len(names) {
+          let name = get(ref names, i);
+          if len(name) > 0 && name != "." && name != ".." {
+            let ignored = rm_rf(path_join(path, name));
+          }
+          i = i + 1;
+        }
+      }
+      Result.Err(_) => { }
+    }
+  }
+  return remove(path);
+}
+
+fn fail(msg: string) {
+  print("install_test: " + msg);
+  if len(G_ROOT) > 0 {
+    let ignored = rm_rf(G_ROOT);
+    G_ROOT = "";
+  }
+  exit(1);
+}
+
+fn mkdir_p(path: string) {
+  if len(path) == 0 || fs_is_dir(path) { return; }
+  let i = 0;
+  let start = 0;
+  while i <= len(path) {
+    if i == len(path) || byte_at(path, i) == 47 {
+      if i > start {
+        let part = path[0 .. i];
+        if !fs_is_dir(part) { let ignored = fs_mkdir(part); }
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+}
+
+fn run_capture(args: List[string], ref out_stdout: string,
+    ref out_stderr: string, ref out_status: int) {
+  let o = proc_options_new();
+  let r = proc_capture(args, ref o);
+  out_stdout = r.stdout;
+  out_stderr = r.stderr;
+  out_status = r.status;
+}
+
+fn run_status(args: List[string]) -> int {
+  let o = proc_options_new();
+  let r = proc_capture(args, ref o);
+  return r.status;
+}
+
+fn read_or(path: string, fallback: string) -> string {
+  match try_read_file(path) {
+    Result.Ok(value) => { return value; }
+    Result.Err(_) => { return fallback; }
+  }
+  return fallback;
+}
+
+fn compile_prog(seedc: string, source: string, output: string) {
+  let a = List[string]();
+  push(ref a, seedc);
+  push(ref a, source);
+  push(ref a, output);
+  let out = "";
+  let err = "";
+  let status = 0;
+  run_capture(a, ref out, ref err, ref status);
+  if status != 0 { fail("compile " + source + " failed: " + out + err); }
+  let ch = List[string]();
+  push(ref ch, "chmod");
+  push(ref ch, "+x");
+  push(ref ch, output);
+  if run_status(ch) != 0 { fail("chmod " + output + " failed"); }
+}
+
+fn detect_workspace() -> string {
+  let p = slash(cwd());
+  let attempts = 0;
+  while attempts < 10 {
+    if fs_is_dir(p + "/seed-libs") && fs_is_dir(p + "/seed-apps") { return p; }
+    let up = parent(p);
+    if len(up) == 0 || up == p { return ""; }
+    p = up;
+    attempts = attempts + 1;
+  }
+  return "";
+}
+
+fn detect_project(ws: string) -> string {
+  let c = slash(cwd());
+  if file_exists(c + "/tools/install.sd") { return c; }
+  let candidate = ws + "/seed-apps/nib";
+  if file_exists(candidate + "/tools/install.sd") { return candidate; }
+  return "";
+}
+
+fn make_release(seedc: string, work: string, dir_name: string,
+    version: string) -> string {
+  let dir = work + "/" + dir_name;
+  mkdir_p(dir);
+  let src = work + "/" + dir_name + ".sd";
+  write_file(src, "fn main() { print(\"nib " + version + "\"); }\n");
+  let exe = dir + "/nib-linux-x86_64";
+  compile_prog(seedc, src, exe);
+  let digest = text_hex_encode_string(sha256(bytes(read_file(exe))));
+  write_file(dir + "/SHA256SUMS", digest + "  nib-linux-x86_64\n");
+  return dir;
+}
+
+fn run_tool(args: List[string], env_pairs: List[string], log_path: string,
+    ref out_code: int) {
+  let o = proc_spawn_options_new();
+  let i = 0;
+  while i < len(env_pairs) {
+    push(ref o.env, get(ref env_pairs, i));
+    i = i + 1;
+  }
+  push(ref o.unset, "NIB_LINK_DIR");
+  push(ref o.unset, "NIB_VERSION");
+  o.stdout = log_path;
+  match proc_spawn(args, ref o) {
+    Result.Ok(pid) => { out_code = proc_wait_timeout(pid, 30000); }
+    Result.Err(error) => {
+      write_file(log_path, "spawn failed: " + error);
+      out_code = 127;
+    }
+  }
+}
+
+fn run_installer(installer: string, args: List[string], env_pairs: List[string],
+    log_path: string, ref out_code: int) {
+  let a = List[string]();
+  push(ref a, installer);
+  let i = 0;
+  while i < len(args) {
+    push(ref a, get(ref args, i));
+    i = i + 1;
+  }
+  run_tool(a, env_pairs, log_path, ref out_code);
+}
+
+fn version_of(path: string) -> string {
+  let a = List[string]();
+  push(ref a, path);
+  push(ref a, "--version");
+  let out = "";
+  let err = "";
+  let status = 0;
+  run_capture(a, ref out, ref err, ref status);
+  if status != 0 { return ""; }
+  return text_trim(out);
+}
+
+fn link_target(link: string) -> string {
+  let a = List[string]();
+  push(ref a, "readlink");
+  push(ref a, link);
+  let out = "";
+  let err = "";
+  let status = 0;
+  run_capture(a, ref out, ref err, ref status);
+  if status != 0 { return ""; }
+  return text_trim(out);
+}
+
+fn count_needle(text: string, needle: string) -> int {
+  let count = 0;
+  let i = 0;
+  while i + len(needle) <= len(text) {
+    let j = 0;
+    while j < len(needle) && byte_at(text, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == len(needle) { count = count + 1; i = i + len(needle); }
+    else { i = i + 1; }
+  }
+  return count;
+}
+
+fn has_temp_left(dir: string) -> bool {
+  match fs_list(dir) {
+    Result.Ok(names) => {
+      let i = 0;
+      while i < len(names) {
+        if text_starts_with(get(ref names, i), ".nib.tmp.") { return true; }
+        i = i + 1;
+      }
+    }
+    Result.Err(_) => { }
+  }
+  return false;
+}
+
+fn env_item(key: string, value: string) -> string {
+  return key + "=" + value;
+}
+
+fn main() {
+  let ua = List[string]();
+  push(ref ua, "uname");
+  push(ref ua, "-s");
+  let os_out = "";
+  let os_err = "";
+  let st = 0;
+  run_capture(ua, ref os_out, ref os_err, ref st);
+  let ub = List[string]();
+  push(ref ub, "uname");
+  push(ref ub, "-m");
+  let ar_out = "";
+  let ar_err = "";
+  st = 0;
+  run_capture(ub, ref ar_out, ref ar_err, ref st);
+  if text_trim(os_out) != "Linux" || text_trim(ar_out) != "x86_64" {
+    print("install_test: skipped (needs Linux x86_64)");
+    return;
+  }
+  let ws = detect_workspace();
+  if len(ws) == 0 {
+    print("install_test: run from inside the Seed workspace");
+    exit(2);
+  }
+  let project = detect_project(ws);
+  if len(project) == 0 { fail("nib project root not found"); }
+  let seedc = slash(env("SEEDC"));
+  if len(seedc) == 0 { seedc = ws + "/seed-lang/.build/seedc"; }
+  if !file_exists(seedc) { fail("seedc not found at " + seedc); }
+  let work = "";
+  match fs_temp_dir("nib-install-test-") {
+    Result.Ok(path) => { work = slash(path); G_ROOT = work; }
+    Result.Err(error) => { fail("cannot create temp dir: " + error); }
+  }
+  let installer = work + "/installer";
+  compile_prog(seedc, project + "/tools/install.sd", installer);
+  let rel1 = make_release(seedc, work, "rel1", "0.1.0");
+  let rel2 = make_release(seedc, work, "rel2", "0.2.0");
+  let rel1_url = "file://" + rel1;
+  let rel2_url = "file://" + rel2;
+
+  // 1. Default dir under $HOME, PATH profile edit, idempotent re-run.
+  let home1 = work + "/home1";
+  mkdir_p(home1);
+  write_file(home1 + "/.profile", "");
+  write_file(home1 + "/.bashrc", "");
+  let env1 = List[string]();
+  push(ref env1, env_item("HOME", home1));
+  push(ref env1, env_item("NIB_BASE_URL", rel1_url));
+  push(ref env1, env_item("NIB_INSTALL_DIR", home1 + "/.local/bin"));
+  let no_args = List[string]();
+  let log_path = work + "/out1";
+  let code = 0;
+  run_installer(installer, no_args, env1, log_path, ref code);
+  if code != 0 { print(read_or(log_path, "")); fail("basic install failed"); }
+  let bin1 = home1 + "/.local/bin/nib";
+  if !file_exists(bin1) { fail("binary not installed"); }
+  if version_of(bin1) != "nib 0.1.0" { fail("wrong version"); }
+  if count_needle(read_or(home1 + "/.profile", ""), "added by nib") != 1 {
+    fail("profile not updated");
+  }
+  if count_needle(read_or(home1 + "/.bashrc", ""), "added by nib") != 1 {
+    fail("bashrc not updated");
+  }
+  log_path = work + "/out1b";
+  code = 0;
+  run_installer(installer, no_args, env1, log_path, ref code);
+  if code != 0 { print(read_or(log_path, "")); fail("re-run failed"); }
+  if count_needle(read_or(home1 + "/.profile", ""), "added by nib") != 1 {
+    fail("profile duplicated");
+  }
+  if count_needle(read_or(home1 + "/.bashrc", ""), "added by nib") != 1 {
+    fail("bashrc duplicated");
+  }
+  if has_temp_left(home1 + "/.local/bin") { fail("temp file left behind"); }
+
+  // 2. --link-dir creates a symlink and leaves profiles alone; --force replaces.
+  let home2 = work + "/home2";
+  let pathbin = work + "/pathbin";
+  mkdir_p(home2);
+  mkdir_p(pathbin);
+  write_file(home2 + "/.profile", "");
+  let env2 = List[string]();
+  push(ref env2, env_item("HOME", home2));
+  push(ref env2, env_item("NIB_BASE_URL", rel1_url));
+  push(ref env2, env_item("NIB_INSTALL_DIR", home2 + "/bin"));
+  let args2 = List[string]();
+  push(ref args2, "--link-dir");
+  push(ref args2, pathbin);
+  log_path = work + "/out2";
+  code = 0;
+  run_installer(installer, args2, env2, log_path, ref code);
+  if code != 0 { print(read_or(log_path, "")); fail("link install failed"); }
+  if link_target(pathbin + "/nib") != home2 + "/bin/nib" { fail("symlink target wrong"); }
+  if count_needle(read_or(home2 + "/.profile", ""), "added by nib") != 0 {
+    fail("profile touched in link mode");
+  }
+  let pathbin2 = work + "/pathbin2";
+  mkdir_p(pathbin2);
+  write_file(pathbin2 + "/nib", "keep\n");
+  let env2b = List[string]();
+  push(ref env2b, env_item("HOME", home2));
+  push(ref env2b, env_item("NIB_BASE_URL", rel1_url));
+  push(ref env2b, env_item("NIB_INSTALL_DIR", home2 + "/bin2"));
+  let args2b = List[string]();
+  push(ref args2b, "--link-dir");
+  push(ref args2b, pathbin2);
+  log_path = work + "/out2b";
+  code = 0;
+  run_installer(installer, args2b, env2b, log_path, ref code);
+  if code == 0 { fail("existing file in --link-dir replaced without --force"); }
+  if read_or(pathbin2 + "/nib", "") != "keep\n" {
+    fail("existing file was modified");
+  }
+  let args2c = List[string]();
+  push(ref args2c, "--link-dir");
+  push(ref args2c, pathbin2);
+  push(ref args2c, "--force");
+  log_path = work + "/out2c";
+  code = 0;
+  run_installer(installer, args2c, env2b, log_path, ref code);
+  if code != 0 { print(read_or(log_path, "")); fail("forced link install failed"); }
+  if link_target(pathbin2 + "/nib") != home2 + "/bin2/nib" {
+    fail("force did not replace file with symlink");
+  }
+
+  // 3. Checksum mismatch fails before replacing the previous version.
+  write_file(rel2 + "/SHA256SUMS",
+    "0000000000000000000000000000000000000000000000000000000000000000  nib-linux-x86_64\n");
+  let env3 = List[string]();
+  push(ref env3, env_item("HOME", home1));
+  push(ref env3, env_item("NIB_BASE_URL", rel2_url));
+  push(ref env3, env_item("NIB_INSTALL_DIR", home1 + "/.local/bin"));
+  log_path = work + "/out3";
+  code = 0;
+  run_installer(installer, no_args, env3, log_path, ref code);
+  if code == 0 { fail("checksum mismatch accepted"); }
+  let log3 = read_or(log_path, "");
+  if !text_contains(log3, "checksum mismatch") { fail("missing checksum error"); }
+  if version_of(bin1) != "nib 0.1.0" { fail("previous binary replaced"); }
+  if has_temp_left(home1 + "/.local/bin") {
+    fail("temp file left behind after failure");
+  }
+
+  // 4. --dir + --no-modify-path, --help, and bad option handling.
+  let home4 = work + "/home4";
+  mkdir_p(home4);
+  let env4 = List[string]();
+  push(ref env4, env_item("HOME", home4));
+  push(ref env4, env_item("NIB_BASE_URL", rel1_url));
+  let args4 = List[string]();
+  push(ref args4, "--dir");
+  push(ref args4, home4 + "/custom");
+  push(ref args4, "--no-modify-path");
+  log_path = work + "/out4";
+  code = 0;
+  run_installer(installer, args4, env4, log_path, ref code);
+  if code != 0 { print(read_or(log_path, "")); fail("--dir install failed"); }
+  if version_of(home4 + "/custom/nib") != "nib 0.1.0" {
+    fail("custom dir install failed");
+  }
+  if file_exists(home4 + "/.profile") { fail("--no-modify-path created a profile"); }
+  let help_args = List[string]();
+  push(ref help_args, "--help");
+  log_path = work + "/out5";
+  code = 0;
+  run_installer(installer, help_args, env4, log_path, ref code);
+  if code != 0 || !text_contains(read_or(log_path, ""), "nib installer") {
+    fail("--help failed");
+  }
+  let bad_args = List[string]();
+  push(ref bad_args, "--bogus");
+  let env6 = List[string]();
+  push(ref env6, env_item("NIB_BASE_URL", rel1_url));
+  log_path = work + "/out6";
+  code = 0;
+  run_installer(installer, bad_args, env6, log_path, ref code);
+  if code == 0 { fail("unknown option accepted"); }
+  let ignored = rm_rf(work);
+  G_ROOT = "";
+  print("install_test: ok");
+}

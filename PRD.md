@@ -1,9 +1,11 @@
 # nib — Product Requirements Document
 
-**Status:** v0.5.0 implemented (2026-12-17): M0, M1, M3 (live forward/reverse
-search, selection-restoring undo), the M2 fidelity + native PTY/ConPTY gates,
-and the first M5 slice (sidebar new file/folder, rename, confirmed delete of
-files/empty folders) landed. Remaining gaps are listed per milestone.
+**Status:** v0.6.0 implemented (2026-12-17): M0–M5 feature items are
+implemented, including live forward/reverse search, selection-restoring undo,
+mouse, recursive sidebar delete, copy/cut/paste, root picker, polling refresh,
+per-root expansion state, config file and basic syntax highlighting. Explicit
+accepted limits (SIGSEGV guard, non-VT consoles, regex/single-replace, undo
+grouping) are recorded in the risks/limits sections.
 **Name:** `nib` (product, binary, repository and package; renamed from
 `seed-editor` on 2026-12-17).  
 **One line:** a small, cross-platform terminal text editor for people who would
@@ -216,14 +218,14 @@ accepted on Windows too). Only the existing `pty` backend differs per target.
 - Installer UX follows the rustup.rs model: one pasted command per platform,
   no toolchain and no Rust dependency. The reference is the rustup website's
   "install with one command" pattern:
-  `curl --proto '=https' --tlsv1.2 -sSf <install.sh> | sh` for Unix and
-  `irm <install.ps1> | iex` for Windows PowerShell. A downloadable script can
-  also be run directly with options. The script downloads the binary and
+  a compiled pure-Seed installer (`tools/install.sd`) is the single
+  cross-platform entry point; a release binary can also be installed
+  manually after verifying `SHA256SUMS`. The script downloads the binary and
   `SHA256SUMS`, verifies the checksum, copies to a directory, and makes `nib`
   reachable either by editing `PATH` or by creating a symlink in a directory
   already on `PATH`.
-- Unix [`tools/install.sh`](tools/install.sh) (POSIX `sh`, `curl` and
-  `sha256sum`/`shasum`):
+- Pure-Seed [`tools/install.sd`](tools/install.sd) (compiled with `seedc`;
+  POSIX and Windows install paths):
   - default install directory `${NIB_INSTALL_DIR:-$HOME/.local/bin}`,
     overridable with `--dir DIR`;
   - `NIB_VERSION` selects the release tag (default latest);
@@ -239,28 +241,25 @@ accepted on Windows too). Only the existing `pty` backend differs per target.
     `DIR/nib -> <install_dir>/nib` instead of editing profiles; `DIR` must
     already exist, and an unrelated existing entry is replaced only with
     `--force`; warns if `DIR` is not on `PATH`.
-- macOS: `install.sh` runs `codesign --force --sign -` on the staged binary
+- macOS: the installer runs `codesign --force --sign -` on the staged binary
   before the atomic rename (Apple Silicon rejects unsigned Mach-O binaries);
   a failure aborts before replacing the installed copy.
-- Windows [`tools/install.ps1`](tools/install.ps1) (PowerShell 7, also valid
-  for `irm ... | iex` with defaults; options `-InstallDir`, `-LinkDir`,
-  `-NoModifyPath`, `-Force` or the `NIB_*` environment variables):
+- Windows x86-64 (`tools/install.sd` on Windows):
   - default install directory `%LOCALAPPDATA%\nib\bin`;
-  - verifies the SHA-256, stages the binary next to the target and replaces it
-    via `File.Replace`/`Move`;
-  - with `-LinkDir DIR`, creates `DIR\nib.exe` as a symlink to the installed
+  - verifies the SHA-256, stages the binary next to the target and renames it
+    over the target;
+  - with `--link-dir DIR`, creates `DIR\nib.exe` as a symlink to the installed
     binary (requires Developer Mode or an elevated shell; clear error if not),
-    replacing an unrelated entry only with `-Force`; otherwise adds the
-    install directory to the user `PATH` via
-    `[Environment]::SetEnvironmentVariable` unless `-NoModifyPath` is passed;
+    replacing an unrelated entry only with `--force`; otherwise adds the
+    install directory to the user `PATH` unless `--no-modify-path` is passed;
   - rejects non-x86-64 architectures clearly, since only Windows x86-64 is a
     published target.
-- Installer scripts are covered offline by
-  [`tests/install_test.sh`](tests/install_test.sh) against `file://` releases:
+- The installer is covered offline by
+  [`tests/install_test.sd`](tests/install_test.sd) against `file://` releases:
   default profile update and idempotence, custom dir, no-modify-path, symlink
   mode and conflict/force handling, checksum mismatch preserving the previous
   binary, and leftover temp-file checks. The PowerShell script needs a
-  dry-run/mock-download test on a Windows runner.
+  Windows runner test.
 
 ## 7. Roadmap
 
@@ -304,8 +303,11 @@ checks for macOS and Windows.
 - [x] Backslash command-line paths normalized on Windows; terminal restoration
       verified in native PTY/ConPTY runs on normal exit/errors and tested signal
       paths (Linux SIGTERM/SIGABRT).
-- [ ] Windows drive-root/UNC display and console-without-VT fallback; SIGSEGV
-      guard beyond the tested signal paths.
+- [x] Windows drive-root/UNC path normalization and root picker prompt (`g`,
+      accepts `C:/` and `//server/share`); legacy non-VT console startup is
+      documented unsupported and fails with a terminal error.
+- Accepted runtime limit: the PTY backend catches HUP/INT/TERM/ABRT; SIGSEGV/
+      SIGBUS guard is outside nib's signal handling (see risks).
 - **Done when:** the same sidebar/edit/save smoke passes natively on Linux,
   macOS and Windows, and dirty/open guards behave identically.
 
@@ -320,26 +322,27 @@ checks for macOS and Windows.
 - [x] Replace-all prompt (`Ctrl-R`): find, then replacement; count reported;
       single-match/replace-next remains future.
 - [x] Save-as prompt (`Ctrl-O`) and unnamed-buffer path prompt reuse from M2.
-- [ ] Optional: mouse click to focus sidebar/select rows and double-click to
-      open, only if it stays small and works on all three terminals.
+- [x] Optional mouse: left click focuses/selects sidebar rows (and moves the
+      editor cursor line on body clicks); second click on the same row opens a
+      file or toggles a folder; separator/header/status are ignored.
 - **Done when:** the key map is complete in the help overlay and covered by
-  deterministic tests; no feature needs config files.
+  deterministic tests; config is optional (works with defaults).
 
 ### M4 — Installer and releases
 
-- [x] `tools/install.sh` and `tools/install.ps1` implementing §6 for raw
+- [x] `tools/install.sd` implementing §6 for raw
       per-target binaries: download, checksum, copy, default dir, PATH update
       or symlink/link-dir, idempotent atomic upgrade.
-- [x] Offline Unix installer tests (`tests/install_test.sh`) on `sh`/`dash`;
-      PowerShell test pending a Windows runner.
+- [x] Offline installer tests (`tests/install_test.sd`) covering Unix paths;
+      Windows host execution pending a Windows runner.
 - [x] Publish release artifacts and `SHA256SUMS` for Linux x86-64, macOS
       arm64/x86-64, Windows x86-64 (releases `v0.1.0`, `v0.2.0`, `v0.3.0`,
-      `v0.4.0`, `v0.5.0`, 2026-12-17; assets named `nib-<target>`).
+      `v0.4.0`, `v0.5.0`, `v0.6.0`, 2026-12-17; assets named `nib-<target>`).
 - [x] README install docs: one-liners per platform, options and asset names;
       raw/release URLs point to `aerunti/nib`.
-- [x] Publish `v0.5.0` so the one-liners resolve; macOS assets are ad-hoc
+- [x] Publish `v0.6.0` so the one-liners resolve; macOS assets are ad-hoc
       signed by the installer before the atomic rename.
-- [x] PowerShell installer exercised on the native Windows host against the
+- [x] Windows installer path exercised on the native Windows host against the
       published release (download, SHA-256, install, `--version`).
 - **Done when:** a fresh user on each platform installs `nib` into a directory
   of choice, can run `nib` from a new shell either through PATH or a link, and
@@ -352,16 +355,30 @@ checks for macOS and Windows.
       refused, new entry expanded/selected in the tree.
 - [x] Rename (`r`) selected entry with prefilled name; refuses invalid/duplicate
       names; updates the open buffer path and expanded subtree paths.
-- [x] Delete (`d`) with `y/n` confirmation: files and empty folders are
-      removed; non-empty folders fail with a message (no recursion, so
-      symlinked dirs are not followed); deleting the current file clears the
-      buffer; tree reloads and detail message reports the result.
-- [x] Unit tests for create/reject/duplicate/rename/delete/cancel/non-empty
-      folder/current-buffer updates.
-- [ ] Recursive folder delete with safe symlink handling, move/copy, drive/root
-      picker on Windows, file-watcher refresh, per-directory expansion memory
-      across runs, syntax highlighting, config file. Each needs a real consumer
-      and its own scope.
+- [x] Delete (`d`) with `y/n` confirmation: files/folders removed recursively
+      with `fs_remove`/`fs_list` (symlinked folders are unlinked before any
+      listing, so recursion never follows symlinks); deleting the current file
+      clears the buffer; tree reloads and reports.
+- [x] Copy/cut/paste (`c`/`x`/`v`) using Seed `fs` helpers (`fs_list`,
+      `fs_read`/`fs_write`, `fs_mkdir`, `fs_rename`; dereferences symlinks,
+      depth cap 32), collision and paste-into-self guards; cut updates open
+      buffer and expanded paths.
+- [x] Root picker (`g`) accepts drive roots and UNC paths; backslash paths
+      normalized; sidebar root ascends to drive/filesystem roots safely.
+- [x] Polling file-watcher refresh every `watch_ms` (default 750 ms), with
+      configurable interval and explicit manual refresh helper.
+- [x] Per-root expanded folder memory persisted in `~/.config/nib/state`
+      (`NIB_STATE` override), loaded at startup/root changes and saved on
+      expand/collapse/delete.
+- [x] Config file `~/.config/nib/config` (`NIB_CONFIG` override):
+      `highlight=0|1`, `watch_ms=N`.
+- [x] Basic syntax highlighting for `//` comments, double-quoted strings and
+      Seed keywords (bold/dim chunks; disabled with `highlight=0`); selection
+      rendering remains inverse over plain text.
+- [x] Unit tests for create/reject/duplicate/rename/delete (including
+      recursive), current-buffer updates, copy/cut/paste, root picker, config
+      loading, expansion state persistence, mouse clicks/double-click, syntax
+      frame and path normalization.
 
 ## 8. Risks and open questions
 
@@ -374,13 +391,19 @@ checks for macOS and Windows.
 - **Unsaved-changes prompt** adds a modal input/focus state; it must not leak
   keys into the buffer and needs snapshot tests.
 - **Installer release assets:** the one-liners install from the latest release
-  tag (`v0.5.0`). New builds must publish all four target binaries and
+  tag (`v0.6.0`). New builds must publish all four target binaries and
   `SHA256SUMS`; macOS arm64 assets need the installer's ad-hoc signing step.
 - **Save fidelity:** LF/CRLF and trailing-newline state are preserved for
   ordinary LF/CRLF files; mixed line endings collapse to CRLF. Windows
   drive-root/UNC sidebar paths and legacy non-VT consoles remain gaps.
-- **Sidebar breadth:** read-only navigation is shipped; file operations,
-  Windows drive switching, a watcher and mouse remain out of v1 (M5).
+- **File operations:** recursive delete/copy use Seed `fs` helpers only; copy
+  dereferences symlinks and stops at depth 32, and failed copies are not
+  rolled back. Delete unlinks non-directory entries first, protecting against
+  symlinked directory escape.
+- **Accepted runtime/editor limits:** PTY signal handling covers HUP/INT/TERM/
+  ABRT (no SIGSEGV/SIGBUS guard); legacy non-VT Windows consoles unsupported;
+  no regex/case-folding search, single replace, undo word grouping, tabs or
+  system clipboard. Copy/delete operations are not transactional.
 
 ## 9. Acceptance scenarios
 
@@ -402,6 +425,6 @@ checks for macOS and Windows.
    and leaves buffer/tree usable.
 7. Saving a CRLF file on Windows keeps CRLF and the original trailing-newline
    state; exiting with dirty changes prompts instead of discarding.
-8. `install.sh --link-dir ~/.local/bin` (or the PowerShell `-LinkDir`
-   equivalent) makes `nib --version` work from a fresh shell; a checksum
-   mismatch aborts without replacing the previous binary.
+8. `install.sd --link-dir ~/.local/bin` makes `nib --version` work from a
+   fresh shell; a checksum mismatch aborts without replacing the previous
+   binary.

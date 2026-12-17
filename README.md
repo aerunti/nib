@@ -8,40 +8,37 @@ tests.
 Product requirements, sidebar/file-tree specification and roadmap:
 [PRD.md](PRD.md).
 
-## Install (rustup-style one-liners)
+## Install (pure-Seed installer)
 
-Linux x86-64 and macOS arm64/x86-64:
+`tools/install.sd` is a cross-platform Seed installer. From this directory:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/aerunti/nib/main/tools/install.sh | sh
+SEEDC=../../seed-lang/.build/seedc
+$SEEDC tools/install.sd build/nib-install && chmod +x build/nib-install
+./build/nib-install [--dir DIR] [--link-dir DIR] [--no-modify-path] [--force]
 ```
 
-Windows x86-64 (PowerShell 7):
+It downloads one release binary plus `SHA256SUMS`, verifies the checksum,
+installs to `~/.local/bin` (Unix) or `%LOCALAPPDATA%\nib\bin` (Windows), and
+makes `nib` reachable by updating `PATH`/shell profiles or by creating a
+symlink in an existing `PATH` directory (`--link-dir DIR`).
 
-```powershell
-irm https://raw.githubusercontent.com/aerunti/nib/main/tools/install.ps1 | iex
+- Options: `--dir DIR`, `--link-dir DIR`, `--no-modify-path`, `--force`,
+  `-h`/`--help`.
+- Environment: `NIB_INSTALL_DIR`, `NIB_LINK_DIR`, `NIB_VERSION` (release tag),
+  `NIB_BASE_URL` (release base URL; `file://` supported for offline tests).
+- On macOS the installer applies an ad-hoc `codesign --force --sign -` to the
+  staged binary (Apple Silicon refuses unsigned Mach-O binaries).
+
+Release `v0.6.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
+`nib-macos-x86_64`, `nib-windows-x86_64.exe` and `SHA256SUMS`.
+
+Offline installer test (Linux x86-64): build/run `tests/install_test.sd`:
+
+```sh
+$SEEDC tests/install_test.sd build/install_test && chmod +x build/install_test
+./build/install_test
 ```
-
-The scripts download one binary plus `SHA256SUMS`, verify the checksum, install
-to `~/.local/bin` (Unix) or `%LOCALAPPDATA%\nib\bin` (Windows), and make `nib`
-reachable by updating `PATH` or by creating a symlink in an existing `PATH`
-directory (`--link-dir DIR` on Unix; `-LinkDir DIR` on Windows).
-
-- Unix options: `--dir DIR`, `--link-dir DIR`, `--no-modify-path`, `--force`
-  (`--dir`/`--link-dir` also via `NIB_INSTALL_DIR`/`NIB_LINK_DIR`; when piping,
-  pass flags after `sh -s --`). `NIB_VERSION` selects a tag, `NIB_BASE_URL`
-  overrides the release base URL.
-- Windows options: `-InstallDir`, `-LinkDir`, `-NoModifyPath`, `-Force`, or the
-  same `NIB_*` environment variables; `irm ... | iex` runs with defaults, so
-  download and run `tools/install.ps1` directly to pass flags.
-
-Release `v0.5.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
-`nib-macos-x86_64`, `nib-windows-x86_64.exe` and `SHA256SUMS`; the one-liners
-above install from the latest release. On macOS the installer applies an
-ad-hoc `codesign --force --sign -` to the staged binary (Apple Silicon refuses
-unsigned Mach-O binaries).
-
-Offline installer test: `sh tests/install_test.sh` (Linux x86-64).
 
 ## Build and test
 
@@ -105,12 +102,27 @@ Sidebar explorer:
   root when already at the top level
 - `n`: new empty file in the selected folder (or the selected file's parent);
   `m`: new folder in the same place; `r`: rename the selected entry; `d`:
-  delete the selected entry after `y/n` confirmation (files and empty folders
-  only). Names are single components (no `/` or `\`), existing targets are
+  delete the selected entry after `y/n` confirmation. Folders are removed
+  recursively with `fs_remove`/`fs_list`: a symlinked folder is unlinked by
+  `fs_remove` before any listing, so recursion does not follow symlinks out of
+  the tree. Names are single components (no `/` or `\`), existing targets are
   refused, renaming the open file/folder updates the buffer path and expanded
   tree entries, and deleting the open file clears the buffer.
-- directories sort before files, names bytewise; dotfiles are shown; listings
-  load lazily when a folder expands; no file watcher
+- `c`: copy selected entry to the internal file clipboard; `x`: cut/move it;
+  `v`: paste into the selected folder (or the selected file's parent),
+  refusing collisions and pasting a folder into itself.
+- `g`: prompt for a directory root (useful for Windows drives `D:/` and UNC
+  `//server/share` paths); backslash paths are normalized.
+- Mouse: left click selects a sidebar row and focuses the sidebar; a second
+  click on the same row opens a file or toggles a folder. Clicking the editor
+  focuses it and moves the cursor to that line.
+- Directories sort before files, names bytewise; dotfiles are shown; listings
+  load lazily when a folder expands. A polling watcher refreshes the open tree
+  every `watch_ms` (default 750 ms), and expanded folders are remembered per
+  root across runs in `~/.config/nib/state` (`NIB_STATE` overrides).
+- Config file `~/.config/nib/config` (`NIB_CONFIG` overrides) accepts
+  `highlight=0|1` (default 1: comment/string/keyword syntax highlighting) and
+  `watch_ms=N` (0 disables polling).
 
 Prompts and dialogs:
 
@@ -122,7 +134,7 @@ Prompts and dialogs:
   the Save As prompt and then completes the pending action
 
 The status bar shows the file name, `*` when dirty, cursor position and hints;
-the header shows `nib 0.5` and, when open, the sidebar root path.
+the header shows `nib 0.6` and, when open, the sidebar root path.
 
 ## Scope and limits
 
@@ -136,23 +148,30 @@ the header shows `nib 0.5` and, when open, the sidebar root path.
   newline. Files containing NUL bytes are refused as binary; open errors are
   reported instead of silently truncating. Mixed CRLF/LF files normalize to
   CRLF on save.
-- Sidebar supports new file, new folder, rename and confirmed delete of files
-  or empty folders; recursive folder delete, move/copy, drag, a file watcher,
-  Windows drive switcher and mouse are not implemented. The tree uses lazy
-  `fs_list`/`stat`. Backslash command-line paths are normalized on Windows;
-  drive roots/UNC paths are not deeply exercised yet. Deleting a folder that
-  is not empty fails and reports the error instead of recursing (avoids
-  following symlinked directories through `stat`).
-- No tabs, split panes, syntax highlighting, config file or system clipboard
-  (internal clipboard only; no OSC 52).
+- Sidebar supports new file/folder, rename, recursive delete, copy/cut/paste,
+  root picker (`g`), mouse click/double-click, polling refresh, per-root
+  remembered expansion, config file and basic syntax highlighting. Recursive
+  delete/copy use the Seed `fs` helpers only (no external `rm`/`cp`); copying
+  dereferences symlinks and stops at depth 32. Drag-and-drop and a Windows
+  drive list UI are not implemented (use `g` with `C:/` or a UNC path). The
+  polling watcher is not an inotify/FSEvents/ReadDirectoryChangesW backend.
+- Syntax highlighting is intentionally small: comments (`//`), double-quoted
+  strings and Seed keywords in bold/dim; no language grammars or themes.
+- No tabs, split panes or system clipboard (internal clipboard only; no
+  OSC 52).
 - One column per Unicode scalar; CJK/emoji widths are not modeled yet.
 - Terminal restore is explicit on normal exit, handled I/O errors and caught
   signals. Native PTY/ConPTY coverage exists on Linux, macOS arm64/x86-64 and
-  Windows x86-64; legacy Windows consoles without VT/ConPTY are unsupported,
-  and the SIGSEGV/SIGABRT guard outside the tested `--abort` path remains open
-  in `PRD.md` M2 and `roadmap_tui.md`.
+  Windows x86-64; legacy Windows consoles without VT/ConPTY are unsupported
+  and reported at terminal startup.
+- Accepted runtime limits: the PTY backend catches HUP/INT/TERM/ABRT, not
+  SIGSEGV/SIGBUS; a hard segfault can leave the terminal in raw/alt-screen
+  mode until reset. Copy/delete failures are reported by status message;
+  partial copies are not rolled back.
 - `tests/pty_test.py` (Linux/macOS) and `tests/conpty_test.py` (Windows) cover
   editing, save, restore, signals where available, and the sidebar
   open/expand/open-file/hide flow; `tests/editor_test.sd` covers CRLF/trailing
-  newline fidelity, binary detection, prompts, search/replace, sidebar model
-  and undo/redo.
+  newline fidelity, binary detection, prompts, search/replace, sidebar model,
+  file operations, copy/cut/paste, root picker, config/state, mouse, syntax
+  frame and undo/redo; `tests/install_test.sd` covers the pure-Seed installer
+  offline.

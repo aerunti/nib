@@ -178,6 +178,19 @@ fn main() {
   let ignored_9 = fs_remove(tree + "/renamed");
   let ignored_10 = fs_remove(tree + "/mv.txt");
   let ignored_11 = fs_remove(tree + "/mv2.txt");
+  let ignored_12 = fs_remove(tree + "/nested/deep/x.txt");
+  let ignored_13 = fs_remove(tree + "/nested/deep");
+  let ignored_14 = fs_remove(tree + "/nested");
+  let ignored_15 = fs_remove(tree + "/box/src.txt");
+  let ignored_16 = fs_remove(tree + "/box");
+  let ignored_17 = fs_remove(tree + "/src.txt");
+  let ignored_18 = fs_remove(tree + "/nibconfig");
+  let ignored_19 = fs_remove(tree + "/nibstate");
+  let ignored_20 = fs_remove(tree + "/mtree/sub/c.txt");
+  let ignored_21 = fs_remove(tree + "/mtree/a.txt");
+  let ignored_22 = fs_remove(tree + "/mtree/b.txt");
+  let ignored_23 = fs_remove(tree + "/mtree/sub");
+  let ignored_24 = fs_remove(tree + "/mtree");
   let made_root = fs_mkdir(tree);
   let made_sub = fs_mkdir(tree + "/sub");
   write_file(tree + "/a.txt", "A");
@@ -540,12 +553,16 @@ fn main() {
   check(editor_apply(ref op, test_key("y")) == ED_NONE, "confirm delete");
   check(!file_exists(tree + "/d.txt") && !names_has(op.side_names, "d.txt"),
         "file deleted");
-  op.side_sel = names_index(op.side_names, "sub");
-  check(editor_apply(ref op, test_key("d")) == ED_NONE, "delete sub prompt");
-  check(editor_apply(ref op, test_key("y")) == ED_NONE, "confirm delete sub");
-  check(fs_is_dir(tree + "/sub") && file_exists(tree + "/sub/c.txt") &&
-        text_contains(op.message, "delete failed"),
-        "non-empty folder delete refused");
+  let mk_nested = fs_mkdir(tree + "/nested");
+  let mk_deep = fs_mkdir(tree + "/nested/deep");
+  write_file(tree + "/nested/deep/x.txt", "X");
+  editor_refresh_sidebar(ref op);
+  op.side_sel = names_index(op.side_names, "nested");
+  check(editor_apply(ref op, test_key("d")) == ED_NONE, "delete nested prompt");
+  check(editor_apply(ref op, test_key("y")) == ED_NONE, "confirm delete nested");
+  check(!fs_is_dir(tree + "/nested") &&
+        !file_exists(tree + "/nested/deep/x.txt"),
+        "recursive folder delete removes children");
   op.side_sel = names_index(op.side_names, "renamed");
   check(editor_apply(ref op, test_key("d")) == ED_NONE, "delete renamed prompt");
   check(editor_apply(ref op, test_key("y")) == ED_NONE, "confirm delete renamed");
@@ -576,6 +593,119 @@ fn main() {
         editor_text(ref dc) == "" && !dc.dirty,
         "deleting current file resets buffer");
 
+  // copy/cut/paste in the sidebar
+  write_file(tree + "/src.txt", "S");
+  let mk_box = fs_mkdir(tree + "/box");
+  let cp = editor_new("", "");
+  cp.side_root = tree;
+  editor_sidebar_start(ref cp);
+  cp.side_sel = names_index(cp.side_names, "src.txt");
+  check(editor_apply(ref cp, test_key("c")) == ED_NONE, "copy key");
+  check(cp.side_clip == tree + "/src.txt" && !cp.side_clip_cut, "clipboard set");
+  cp.side_sel = names_index(cp.side_names, "box");
+  check(editor_apply(ref cp, test_key("v")) == ED_NONE, "paste copy");
+  check(file_exists(tree + "/box/src.txt") &&
+        read_file(tree + "/box/src.txt") == "S", "file copied into folder");
+  cp.side_sel = names_index(cp.side_names, "box");
+  check(editor_apply(ref cp, test_key("v")) == ED_NONE, "paste collision");
+  check(text_contains(cp.message, "already exists"), "paste collision refused");
+  check(editor_apply(ref cp, test_key("c")) == ED_NONE, "copy again");
+  let ignored_src = fs_remove(tree + "/src.txt");
+  cp.side_sel = names_index(cp.side_names, "box");
+  check(editor_apply(ref cp, test_event(TUI_KEY, TUI_DOWN, "")) == ED_NONE,
+        "maybe move selection");
+  // select box/src.txt through expanded node if visible; ensure box is open
+  let box_idx = names_index(cp.side_names, "box");
+  if box_idx >= 0 {
+    cp.side_sel = box_idx;
+    let ignored_enter = editor_apply(ref cp, test_event(TUI_KEY, TUI_RIGHT, ""));
+  }
+  let bsrc = names_index(cp.side_paths, tree + "/box/src.txt");
+  check(bsrc >= 0, "copied file visible in tree");
+  cp.side_sel = bsrc;
+  check(editor_apply(ref cp, test_key("x")) == ED_NONE, "cut key");
+  check(cp.side_clip_cut, "cut flag set");
+  cp.side_sel = names_index(cp.side_names, "a.txt");
+  check(editor_apply(ref cp, test_key("v")) == ED_NONE, "paste cut");
+  check(file_exists(tree + "/src.txt") && !file_exists(tree + "/box/src.txt"),
+        "cut moved file to selected parent");
+  check(cp.path == "" && cp.side_clip == "", "cut clipboard cleared");
+
+  // root picker prompt
+  let rt = editor_new("", "");
+  rt.side_root = tree;
+  editor_sidebar_start(ref rt);
+  check(editor_apply(ref rt, test_key("g")) == ED_NONE, "g root prompt");
+  check(rt.prompt_kind == P_ROOT && rt.prompt_text == tree, "root prompt prefilled");
+  check(editor_apply(ref rt, test_ctrl(21)) == ED_NONE, "clear root prompt");
+  check(editor_apply(ref rt, test_key(tree + "/sub")) == ED_NONE, "type root path");
+  check(editor_apply(ref rt, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "submit root path");
+  check(rt.side_root == editor_abs_path(tree + "/sub") &&
+        len(rt.side_names) == 1 && rt.side_names[0] == "c.txt",
+        "root picker changes sidebar root");
+
+  // config file and per-root expansion state persistence
+  write_file(tree + "/nibconfig", "highlight=0\nwatch_ms=50\n");
+  let cf = editor_new("", "");
+  cf.config_path = tree + "/nibconfig";
+  editor_load_config(ref cf);
+  check(cf.highlights == 0 && cf.watch_ms == 50, "config loaded");
+  let st = editor_new(tree + "/a.txt", "A");
+  st.side_root = tree;
+  st.state_path = tree + "/nibstate";
+  editor_sidebar_start(ref st);
+  st.side_sel = names_index(st.side_names, "sub");
+  check(editor_apply(ref st, test_event(TUI_KEY, TUI_RIGHT, "")) == ED_NONE,
+        "expand sub for state");
+  check(file_exists(tree + "/nibstate"), "state file written on expand");
+  let st2 = editor_new(tree + "/a.txt", "A");
+  st2.side_root = tree;
+  st2.state_path = tree + "/nibstate";
+  editor_load_state(ref st2);
+  check(st2.side_expanded[0] == tree + "/sub", "expansion state loaded");
+  let empty_exp = List[string]();
+  st2.side_expanded = empty_exp;
+  editor_load_state(ref st2);
+  check(len(st2.side_expanded) == 1, "state replaced expanded list");
+
+  // syntax highlight on/off, mouse clicks and double click open
+  let mtree = tree + "/mtree";
+  let mk_mtree = fs_mkdir(mtree);
+  let mk_ms = fs_mkdir(mtree + "/sub");
+  write_file(mtree + "/a.txt", "A");
+  write_file(mtree + "/b.txt", "B");
+  write_file(mtree + "/sub/c.txt", "C");
+  let mo = editor_new(mtree + "/a.txt", "A");
+  mo.side_root = mtree;
+  editor_sidebar_start(ref mo);
+  let msurf = surface_new(10, 60);
+  editor_render(ref mo, ref msurf);
+  check(mo.side_sel == names_index(mo.side_names, "a.txt"), "mouse test initial");
+  check(editor_apply(ref mo, test_event(TUI_MOUSE, 0, "3,2")) == ED_NONE,
+        "mouse click row");
+  check(mo.side_sel == 0 && mo.side_focus, "mouse selects sidebar row");
+  check(editor_apply(ref mo, test_event(TUI_MOUSE, 0, "3,2")) == ED_NONE,
+        "mouse double click");
+  check(len(mo.side_names) == 4 && mo.side_names[1] == "c.txt",
+        "double click expands folder");
+  check(editor_apply(ref mo, test_event(TUI_MOUSE, 0, "3,3")) == ED_NONE,
+        "mouse click nested");
+  check(editor_apply(ref mo, test_event(TUI_MOUSE, 0, "3,3")) == ED_NONE,
+        "mouse double click open");
+  check(mo.path == mtree + "/sub/c.txt" && editor_text(ref mo) == "C",
+        "double click opens file");
+
+  let hl = editor_new("// comment\nfn main() { let x = \"s\"; }", "");
+  check(hl.highlights == 1, "highlight default on");
+  let hsurf = surface_new(8, 60);
+  editor_render(ref hl, ref hsurf);
+  let hterm = test_terminal(8, 60);
+  check(test_apply(ref hterm, surface_ansi(ref hsurf)) > 0, "highlight frame");
+  check(text_contains(test_snapshot(ref hterm), "// comment"),
+        "highlighted line text preserved");
+  check(editor_norm_path("C:\\Users\\x") == "C:/Users/x", "path normalization");
+
   let rm_0 = fs_remove(tree + "/sub/c.txt");
   let rm_1 = fs_remove(tree + "/a.txt");
   let rm_2 = fs_remove(tree + "/b.txt");
@@ -585,5 +715,15 @@ fn main() {
   let rm_4c = fs_remove(tree + "/lf.txt");
   let rm_5 = fs_remove(tree + "/sub");
   let rm_6 = fs_remove(tree);
+  let rm_7 = fs_remove(tree + "/box/src.txt");
+  let rm_8 = fs_remove(tree + "/box");
+  let rm_9 = fs_remove(tree + "/src.txt");
+  let rm_10 = fs_remove(tree + "/nibconfig");
+  let rm_11 = fs_remove(tree + "/nibstate");
+  let rm_12 = fs_remove(mtree + "/sub/c.txt");
+  let rm_13 = fs_remove(mtree + "/a.txt");
+  let rm_14 = fs_remove(mtree + "/b.txt");
+  let rm_15 = fs_remove(mtree + "/sub");
+  let rm_16 = fs_remove(mtree);
   print("ok");
 }

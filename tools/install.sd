@@ -1,0 +1,550 @@
+// nib installer in pure Seed (replaces tools/install.sh and tools/install.ps1).
+//
+// Usage:
+//   seedc tools/install.sd /tmp/nib-install && chmod +x /tmp/nib-install
+//   /tmp/nib-install [--dir DIR] [--link-dir DIR] [--no-modify-path] [--force]
+//
+// Environment: NIB_INSTALL_DIR, NIB_LINK_DIR, NIB_VERSION, NIB_BASE_URL.
+// Downloads one binary plus SHA256SUMS, verifies the checksum, installs
+// atomically, optionally links into PATH or edits shell profiles, and applies
+// ad-hoc codesign on macOS. Nothing requires admin unless the target does.
+
+import "std.os";
+import "../../../seed-libs/fs/src/fs.sd";
+import "../../../seed-libs/process/src/process.sd";
+import "../../../seed-libs/text/src/text.sd";
+import "../../../seed-libs/crypto/src/crypto.sd";
+
+let G_TMP = "";
+let G_STAGE = "";
+
+fn is_windows() -> bool {
+  let o = env("OS");
+  return len(o) > 0 && text_contains(o, "Windows");
+}
+
+fn slash(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b == 92 && !is_windows() { append_u8(ref out, 47); }
+    else if b == 92 { append_u8(ref out, 47); }
+    else { append_u8(ref out, b); }
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn path_join(a: string, b: string) -> string {
+  if len(a) == 0 { return b; }
+  if byte_at(a, len(a) - 1) == 47 { return a + b; }
+  return a + "/" + b;
+}
+
+fn rm_rf(path: string) -> int {
+  if !file_exists(path) { return 0; }
+  if fs_is_dir(path) {
+    match fs_list(path) {
+      Result.Ok(names) => {
+        let i = 0;
+        while i < len(names) {
+          let name = get(ref names, i);
+          if len(name) > 0 && name != "." && name != ".." {
+            let ignored = rm_rf(path_join(path, name));
+          }
+          i = i + 1;
+        }
+      }
+      Result.Err(_) => { }
+    }
+  }
+  return remove(path);
+}
+
+fn mkdir_p(path: string) {
+  if len(path) == 0 || fs_is_dir(path) { return; }
+  let i = 0;
+  let start = 0;
+  while i <= len(path) {
+    if i == len(path) || byte_at(path, i) == 47 {
+      if i > start {
+        let part = path[0 .. i];
+        if !fs_is_dir(part) {
+          let ignored = fs_mkdir(part);
+        }
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+}
+
+fn cleanup() {
+  if len(G_STAGE) > 0 {
+    let ignored = remove(G_STAGE);
+    G_STAGE = "";
+  }
+  if len(G_TMP) > 0 {
+    let ignored = rm_rf(G_TMP);
+    G_TMP = "";
+  }
+}
+
+fn fail(msg: string) {
+  print("nib: " + msg);
+  cleanup();
+  exit(1);
+}
+
+fn run_capture(args: List[string], ref out_stdout: string,
+    ref out_stderr: string, ref out_status: int) {
+  let o = proc_options_new();
+  let r = proc_capture(args, ref o);
+  out_stdout = r.stdout;
+  out_stderr = r.stderr;
+  out_status = r.status;
+}
+
+fn run_status(args: List[string]) -> int {
+  let o = proc_options_new();
+  let r = proc_capture(args, ref o);
+  return r.status;
+}
+
+fn read_or(path: string, fallback: string) -> string {
+  match try_read_file(path) {
+    Result.Ok(value) => { return value; }
+    Result.Err(_) => { return fallback; }
+  }
+  return fallback;
+}
+
+fn sha256_file_hex(path: string) -> string {
+  let digest = sha256(bytes(read_file(path)));
+  return text_hex_encode_string(digest);
+}
+
+fn lower_ascii(s: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(s) {
+    let b = byte_at(s, i);
+    if b >= 65 && b <= 90 { append_u8(ref out, b + 32); }
+    else { append_u8(ref out, b); }
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn split_ws(line: string, ref out: List[string]) {
+  let i = 0;
+  while i < len(line) {
+    while i < len(line) && (byte_at(line, i) == 32 || byte_at(line, i) == 9 ||
+                            byte_at(line, i) == 10 || byte_at(line, i) == 13) {
+      i = i + 1;
+    }
+    let start = i;
+    while i < len(line) && byte_at(line, i) != 32 && byte_at(line, i) != 9 &&
+          byte_at(line, i) != 10 && byte_at(line, i) != 13 {
+      i = i + 1;
+    }
+    if i > start { push(ref out, line[start .. i]); }
+  }
+}
+
+fn sums_hash_for(path: string, asset: string) -> string {
+  let text = read_or(path, "");
+  let start = 0;
+  let i = 0;
+  while i <= len(text) {
+    if i == len(text) || byte_at(text, i) == 10 {
+      let toks = List[string]();
+      split_ws(text[start .. i], ref toks);
+      if len(toks) >= 2 && get(ref toks, 1) == asset {
+        return lower_ascii(get(ref toks, 0));
+      }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return "";
+}
+
+fn download(url: string, dest: string) {
+  if text_starts_with(url, "file://") {
+    let local = url[7 .. len(url)];
+    if !file_exists(local) { fail("download failed: " + url); }
+    write_file(dest, read_file(local));
+    return;
+  }
+  if len(proc_which("curl")) == 0 { fail("curl is required"); }
+  let a = List[string]();
+  push(ref a, "curl");
+  push(ref a, "-fsSL");
+  if text_starts_with(url, "https://") {
+    push(ref a, "--proto");
+    push(ref a, "=https");
+    push(ref a, "--tlsv1.2");
+  }
+  push(ref a, "-o");
+  push(ref a, dest);
+  push(ref a, url);
+  let out = "";
+  let err = "";
+  let status = 0;
+  run_capture(a, ref out, ref err, ref status);
+  if status != 0 { fail("download failed: " + url); }
+}
+
+fn path_contains(list: string, entry: string) -> bool {
+  if len(entry) == 0 { return false; }
+  let sep = ":";
+  if is_windows() { sep = ";"; }
+  let i = 0;
+  let start = 0;
+  while i <= len(list) {
+    if i == len(list) || list[i .. i + 1] == sep {
+      let part = list[start .. i];
+      if part == entry { return true; }
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn usage() {
+  print("nib installer");
+  print("");
+  print("  --dir DIR          install directory (default: $HOME/.local/bin or %LOCALAPPDATA%\\nib\\bin)");
+  print("  --link-dir DIR     create DIR/nib symlink instead of editing PATH");
+  print("  --no-modify-path   do not edit shell profiles / PATH; print guidance");
+  print("  --force            replace an existing file/symlink in --link-dir");
+  print("  -h, --help         this help");
+  print("");
+  print("Environment: NIB_INSTALL_DIR, NIB_LINK_DIR, NIB_VERSION, NIB_BASE_URL.");
+}
+
+fn append_profile_line(path: string, line: string) {
+  let old = read_or(path, "");
+  write_file(path, old + "\n" + line + "\n");
+}
+
+fn modify_unix_path(install_dir: string) {
+  if path_contains(env("PATH"), install_dir) { return; }
+  let home = env("HOME");
+  let line = "export PATH=\"" + install_dir + ":$PATH\"  # added by nib";
+  let names = List[string]();
+  push(ref names, ".profile");
+  push(ref names, ".bash_profile");
+  push(ref names, ".bashrc");
+  push(ref names, ".zshrc");
+  push(ref names, ".zprofile");
+  let found = false;
+  let touched = false;
+  let i = 0;
+  while i < len(names) {
+    let rc = home + "/" + get(ref names, i);
+    if file_exists(rc) {
+      found = true;
+      if !text_contains(read_or(rc, ""), line) {
+        append_profile_line(rc, line);
+        touched = true;
+      }
+    }
+    i = i + 1;
+  }
+  if !found {
+    append_profile_line(home + "/.profile", line);
+    touched = true;
+  }
+  if touched { print("nib: added " + install_dir + " to PATH; open a new shell to use nib"); }
+}
+
+fn modify_windows_path(install_dir: string) {
+  let current = env("PATH");
+  if path_contains(current, install_dir) { return; }
+  let q = List[string]();
+  push(ref q, "reg");
+  push(ref q, "query");
+  push(ref q, "HKCU\\Environment");
+  push(ref q, "/v");
+  push(ref q, "Path");
+  let out = "";
+  let err = "";
+  let status = 0;
+  run_capture(q, ref out, ref err, ref status);
+  let user_path = "";
+  if status == 0 {
+    let lines = List[string]();
+    let start = 0;
+    let i = 0;
+    while i <= len(out) {
+      if i == len(out) || byte_at(out, i) == 10 {
+        push(ref lines, out[start .. i]);
+        start = i + 1;
+      }
+      i = i + 1;
+    }
+    let li = 0;
+    while li < len(lines) {
+      let line = get(ref lines, li);
+      let at = text_find(line, "REG_EXPAND_SZ");
+      if at < 0 { at = text_find(line, "REG_SZ"); }
+      if at >= 0 {
+        let p = at;
+        while p < len(line) && (byte_at(line, p) != 32 && byte_at(line, p) != 9) {
+          p = p + 1;
+        }
+        while p < len(line) && (byte_at(line, p) == 32 || byte_at(line, p) == 9 ||
+                                byte_at(line, p) == 13) {
+          p = p + 1;
+        }
+        let end = len(line);
+        while end > p && (byte_at(line, end - 1) == 13 || byte_at(line, end - 1) == 10) {
+          end = end - 1;
+        }
+        user_path = line[p .. end];
+      }
+      li = li + 1;
+    }
+  }
+  let new_path = install_dir;
+  if len(user_path) > 0 { new_path = user_path + ";" + install_dir; }
+  let add = List[string]();
+  push(ref add, "reg");
+  push(ref add, "add");
+  push(ref add, "HKCU\\Environment");
+  push(ref add, "/v");
+  push(ref add, "Path");
+  push(ref add, "/t");
+  push(ref add, "REG_EXPAND_SZ");
+  push(ref add, "/d");
+  push(ref add, new_path);
+  push(ref add, "/f");
+  if run_status(add) != 0 { fail("cannot update user PATH"); }
+  print("nib: added " + install_dir + " to your user PATH; open a new terminal to use nib");
+}
+
+fn create_link(dest: string, link_dir: string, force: bool) {
+  if !fs_is_dir(link_dir) { fail("--link-dir " + link_dir + " does not exist"); }
+  let name = "nib";
+  if is_windows() { name = "nib.exe"; }
+  let link = link_dir + "/" + name;
+  let exists = false;
+  let ours = false;
+  if !is_windows() {
+    let lr = List[string]();
+    push(ref lr, "readlink");
+    push(ref lr, link);
+    let target = "";
+    let err = "";
+    let st = 0;
+    run_capture(lr, ref target, ref err, ref st);
+    if st == 0 {
+      exists = true;
+      if text_trim(target) == dest { ours = true; }
+    } else if file_exists(link) {
+      exists = true;
+    }
+  } else {
+    if file_exists(link) { exists = true; }
+  }
+  if exists && !ours {
+    if !force { fail(link + " already exists; use --force to replace it"); }
+    if remove(link) != 0 { fail("cannot replace " + link); }
+    exists = false;
+  }
+  if !ours && !exists {
+    if !is_windows() {
+      let la = List[string]();
+      push(ref la, "ln");
+      push(ref la, "-s");
+      push(ref la, dest);
+      push(ref la, link);
+      if run_status(la) != 0 { fail("cannot create symlink " + link); }
+    } else {
+      let la = List[string]();
+      push(ref la, "cmd.exe");
+      push(ref la, "/c");
+      push(ref la, "mklink");
+      push(ref la, link);
+      push(ref la, dest);
+      if run_status(la) != 0 { fail("cannot create symlink " + link); }
+    }
+  }
+  print("nib: linked " + link + " -> " + dest);
+  let path_list = env("PATH");
+  if !path_contains(path_list, link_dir) {
+    print("nib: warning: " + link_dir + " is not in PATH");
+  }
+}
+
+fn main() {
+  let install_dir = slash(env("NIB_INSTALL_DIR"));
+  let link_dir = slash(env("NIB_LINK_DIR"));
+  let modify_path = true;
+  let force = false;
+  let base_override = env("NIB_BASE_URL");
+  let version = env("NIB_VERSION");
+  let arguments = args();
+  let i = 0;
+  while i < len(arguments) {
+    let tok = get(ref arguments, i);
+    if tok == "--dir" {
+      if i + 1 >= len(arguments) { fail("--dir needs a directory"); }
+      i = i + 1;
+      install_dir = slash(get(ref arguments, i));
+    } else if text_starts_with(tok, "--dir=") {
+      install_dir = slash(tok[6 .. len(tok)]);
+    } else if tok == "--link-dir" {
+      if i + 1 >= len(arguments) { fail("--link-dir needs a directory"); }
+      i = i + 1;
+      link_dir = slash(get(ref arguments, i));
+    } else if text_starts_with(tok, "--link-dir=") {
+      link_dir = slash(tok[11 .. len(tok)]);
+    } else if tok == "--no-modify-path" {
+      modify_path = false;
+    } else if tok == "--force" {
+      force = true;
+    } else if tok == "-h" || tok == "--help" {
+      usage();
+      return;
+    } else {
+      fail("unknown option: " + tok + " (try --help)");
+    }
+    i = i + 1;
+  }
+  if len(install_dir) == 0 {
+    if is_windows() {
+      let local = slash(env("LOCALAPPDATA"));
+      if len(local) > 0 { install_dir = local + "/nib/bin"; }
+      else {
+        let profile = slash(env("USERPROFILE"));
+        if len(profile) == 0 { fail("cannot determine an install directory; pass --dir"); }
+        install_dir = profile + "/.nib/bin";
+      }
+    } else {
+      let home = slash(env("HOME"));
+      if len(home) == 0 { fail("HOME is not set; pass --dir"); }
+      install_dir = home + "/.local/bin";
+    }
+  }
+  let base = "";
+  if len(base_override) > 0 {
+    base = base_override;
+  } else if len(version) > 0 {
+    let tag = "v" + version;
+    if text_starts_with(version, "v") { tag = version; }
+    base = "https://github.com/aerunti/nib/releases/download/" + tag;
+  } else {
+    base = "https://github.com/aerunti/nib/releases/latest/download";
+  }
+  let asset = "";
+  let os_name = "Linux";
+  let arch = "";
+  if is_windows() {
+    os_name = "Windows";
+    arch = env("PROCESSOR_ARCHITECTURE");
+    let alt = env("PROCESSOR_ARCHITEW6432");
+    if len(alt) > 0 { arch = alt; }
+    if arch != "AMD64" {
+      fail("no prebuilt Windows binary for architecture '" + arch +
+        "'; see https://github.com/aerunti/nib/releases");
+    }
+    asset = "nib-windows-x86_64.exe";
+  } else {
+    let ua = List[string]();
+    push(ref ua, "uname");
+    push(ref ua, "-s");
+    let out = "";
+    let err = "";
+    let st = 0;
+    run_capture(ua, ref out, ref err, ref st);
+    if st == 0 && len(text_trim(out)) > 0 { os_name = text_trim(out); }
+    let ub = List[string]();
+    push(ref ub, "uname");
+    push(ref ub, "-m");
+    out = "";
+    err = "";
+    st = 0;
+    run_capture(ub, ref out, ref err, ref st);
+    if st == 0 { arch = text_trim(out); }
+    if os_name == "Linux" && (arch == "x86_64" || arch == "amd64") {
+      asset = "nib-linux-x86_64";
+    } else if os_name == "Darwin" && (arch == "arm64" || arch == "aarch64") {
+      asset = "nib-macos-arm64";
+    } else if os_name == "Darwin" && arch == "x86_64" {
+      asset = "nib-macos-x86_64";
+    } else {
+      fail("no prebuilt nib for " + os_name + " " + arch +
+        "; see https://github.com/aerunti/nib/releases");
+    }
+  }
+  let tmp = "";
+  match fs_temp_dir("nib-install-") {
+    Result.Ok(path) => { G_TMP = slash(path); tmp = G_TMP; }
+    Result.Err(error) => { fail("cannot create temp dir: " + error); }
+  }
+  print("nib: downloading " + asset);
+  let download_path = tmp + "/" + asset;
+  let sums_path = tmp + "/SHA256SUMS";
+  download(base + "/" + asset, download_path);
+  download(base + "/SHA256SUMS", sums_path);
+  let want = sums_hash_for(sums_path, asset);
+  if len(want) == 0 { fail(asset + " is not listed in SHA256SUMS"); }
+  let got = lower_ascii(sha256_file_hex(download_path));
+  if got != want { fail("checksum mismatch for " + asset); }
+  mkdir_p(install_dir);
+  if !fs_is_dir(install_dir) { fail("cannot create " + install_dir); }
+  let name = "nib";
+  if is_windows() { name = "nib.exe"; }
+  let dest = install_dir + "/" + name;
+  if fs_is_dir(dest) { fail(dest + " is a directory"); }
+  let stage = install_dir + "/.nib.tmp." + str(pid());
+  G_STAGE = stage;
+  write_file(stage, read_file(download_path));
+  if !is_windows() {
+    let ca = List[string]();
+    push(ref ca, "chmod");
+    push(ref ca, "755");
+    push(ref ca, stage);
+    if run_status(ca) != 0 { fail("cannot chmod " + stage); }
+  }
+  if os_name == "Darwin" {
+    if len(proc_which("codesign")) == 0 { fail("codesign is required on macOS"); }
+    let sa = List[string]();
+    push(ref sa, "codesign");
+    push(ref sa, "--force");
+    push(ref sa, "--sign");
+    push(ref sa, "-");
+    push(ref sa, stage);
+    let so = proc_options_new();
+    let sr = proc_capture(sa, ref so);
+    if sr.status != 0 { fail("ad-hoc codesign failed for " + asset); }
+  }
+  if rename(stage, dest) != 0 { fail("cannot replace " + dest); }
+  G_STAGE = "";
+  print("nib: installed " + dest);
+  if len(link_dir) > 0 {
+    create_link(dest, link_dir, force);
+  } else if modify_path {
+    if is_windows() { modify_windows_path(install_dir); }
+    else { modify_unix_path(install_dir); }
+  } else if !path_contains(env("PATH"), install_dir) {
+    print("nib: " + install_dir + " is not in PATH; add it with: export PATH=\"" +
+      install_dir + ":$PATH\"");
+  }
+  if file_exists(dest) {
+    let va = List[string]();
+    push(ref va, dest);
+    push(ref va, "--version");
+    let vo = proc_spawn_options_new();
+    match proc_spawn(va, ref vo) {
+      Result.Ok(pid) => { let ignored_rc = proc_wait_timeout(pid, 10000); }
+      Result.Err(_) => { }
+    }
+  }
+  cleanup();
+}

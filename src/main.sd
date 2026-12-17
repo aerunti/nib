@@ -34,7 +34,7 @@ fn nib_norm_path(p: string) -> string {
 }
 
 fn nib_usage() {
-  print("nib 0.5.0 — small nano-like terminal editor");
+  print("nib 0.6.0 — small nano-like terminal editor");
   print("");
   print("Usage: nib [--help] [--version] [FILE|DIR]");
   print("");
@@ -60,7 +60,7 @@ fn main() {
     arg_i = arg_i + 1;
   }
   if do_help { nib_usage(); return; }
-  if do_version { print("nib 0.5.0"); return; }
+  if do_version { print("nib 0.6.0"); return; }
   path = nib_norm_path(path);
   let is_dir = false;
   if len(path) > 0 && fs_is_dir(path) { is_dir = true; }
@@ -91,6 +91,10 @@ fn main() {
     e.side_root = path;
   }
   e.side_root = nib_abs_path(e.side_root);
+  e.config_path = editor_default_config_path();
+  e.state_path = editor_default_state_path();
+  editor_load_config(ref e);
+  editor_load_state(ref e);
   if is_dir { editor_sidebar_start(ref e); }
   let s = tui_session_new();
   match tui_session_start(ref s) {
@@ -124,6 +128,7 @@ fn main() {
       surface = surface_new(rows, cols);
     }
 
+    editor_maybe_refresh(ref e);
     editor_render(ref e, ref surface);
     match tui_render(ref s, ref surface, editor_cursor_row(ref e),
                      editor_cursor_col(ref e)) {
@@ -151,6 +156,7 @@ fn main() {
     }
   }
 
+  editor_save_state(ref e);
   let ignored = tui_session_stop(ref s);
   if e.dirty {
     eprint("nib: quitting with unsaved changes\n");

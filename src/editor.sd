@@ -8,6 +8,8 @@ import "../../../seed-libs/tui_surface/src/tui_surface.sd";
 import "../../../seed-libs/tui_layout/src/tui_layout.sd";
 import "../../../seed-libs/tui_widgets/src/tui_widgets.sd";
 import "../../../seed-libs/fs/src/fs.sd";
+import "../../../seed-libs/text/src/text.sd";
+import "std.os";
 
 pub const ED_NONE = 0;
 pub const ED_QUIT = 1;
@@ -25,6 +27,7 @@ pub const P_NEW_FILE = 8;
 pub const P_NEW_FOLDER = 9;
 pub const P_RENAME = 10;
 pub const P_CONFIRM_DELETE = 11;
+pub const P_ROOT = 12;
 
 const ED_HISTORY_MAX = 100;
 
@@ -55,6 +58,14 @@ pub struct Editor {
   side_dirs: List[int];
   side_open: List[int];
   side_expanded: List[string];
+  side_clip: string;
+  side_clip_cut: bool;
+  last_mouse_idx: int;
+  config_path: string;
+  state_path: string;
+  highlights: int;
+  watch_ms: int;
+  last_refresh_us: int;
   prompt_kind: int;
   prompt_text: string;
   prompt_query: string;
@@ -218,6 +229,14 @@ pub fn editor_new(path: string, text: string) -> Editor {
     side_dirs: List[int](),
     side_open: List[int](),
     side_expanded: List[string](),
+    side_clip: "",
+    side_clip_cut: false,
+    last_mouse_idx: 0 - 1,
+    config_path: "",
+    state_path: "",
+    highlights: 1,
+    watch_ms: 750,
+    last_refresh_us: 0,
     prompt_kind: P_NONE,
     prompt_text: "",
     prompt_query: "",
@@ -1129,6 +1148,7 @@ fn ed_side_expand(ref e: Editor, idx: int, on: bool) {
   ed_side_reload(ref e);
   let at = ed_side_index_of(ref e, path);
   if at >= 0 { e.side_sel = at; }
+  editor_save_state(ref e);
 }
 
 fn ed_side_ascend(ref e: Editor) {
@@ -1150,7 +1170,11 @@ fn ed_side_ascend(ref e: Editor) {
     e.message = "sidebar: at filesystem root";
     return;
   }
+  editor_save_state(ref e);
   e.side_root = parent;
+  let empty = List[string]();
+  e.side_expanded = empty;
+  editor_load_state(ref e);
   ed_side_reload(ref e);
   let at = ed_side_index_of(ref e, current);
   if at >= 0 { e.side_sel = at; } else { e.side_sel = 0; }
@@ -1293,11 +1317,392 @@ fn ed_side_after_rename(ref e: Editor, oldp: string, newp: string) {
   if at >= 0 { e.side_sel = at; }
 }
 
+pub fn editor_norm_path(p: string) -> string {
+  let out = "";
+  let start = 0;
+  let i = 0;
+  while i < len(p) {
+    if byte_at(p, i) == 92 {
+      out = out + p[start .. i] + "/";
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return out + p[start .. len(p)];
+}
+
+pub fn editor_abs_path(p: string) -> string {
+  let n = editor_norm_path(p);
+  if len(n) == 0 { return n; }
+  if byte_at(n, 0) == 47 { return n; }
+  if len(n) >= 2 && byte_at(n, 1) == 58 { return n; }
+  return fs_join(editor_norm_path(cwd()), n);
+}
+
+fn ed_mkdir_p(dir: string) {
+  if len(dir) == 0 { return; }
+  let prefix = "";
+  let i = 0;
+  if byte_at(dir, 0) == 47 { prefix = "/"; i = 1; }
+  while i < len(dir) {
+    let start = i;
+    while i < len(dir) && byte_at(dir, i) != 47 { i = i + 1; }
+    let part = dir[start .. i];
+    if len(part) > 0 {
+      if len(prefix) == 0 {
+        prefix = part;
+      } else if prefix == "/" {
+        prefix = "/" + part;
+      } else {
+        prefix = prefix + "/" + part;
+      }
+      let ignored = fs_mkdir(prefix);
+    }
+    i = i + 1;
+  }
+}
+
+fn ed_parent_dir(path: string) -> string {
+  let i = len(path) - 1;
+  while i >= 0 && byte_at(path, i) != 47 { i = i - 1; }
+  if i < 0 { return ""; }
+  if i == 0 { return "/"; }
+  return path[0 .. i];
+}
+
+fn ed_remove_tree(path: string) -> bool {
+  if len(path) == 0 { return false; }
+  if fs_remove(path) == 0 { return true; }
+  // Remove failed: if this is a non-empty directory, remove children first.
+  // A symlink to a directory is unlinked by the fs_remove above, so recursion
+  // never follows symlinked directories.
+  match fs_list(path) {
+    Result.Ok(names) => {
+      if len(names) == 0 { return false; }
+      let i = 0;
+      while i < len(names) {
+        let child = fs_join(path, names[i]);
+        if !ed_remove_tree(child) { return false; }
+        i = i + 1;
+      }
+      return fs_remove(path) == 0;
+    }
+    Result.Err(_) => { return false; }
+  }
+}
+
+fn ed_copy_tree_depth(src: string, dst: string, depth: int) -> bool {
+  if depth > 32 { return false; }
+  if fs_is_dir(src) {
+    if fs_mkdir(dst) != 0 { return false; }
+    match fs_list(src) {
+      Result.Ok(names) => {
+        let i = 0;
+        while i < len(names) {
+          let from = fs_join(src, names[i]);
+          let to = fs_join(dst, names[i]);
+          if !ed_copy_tree_depth(from, to, depth + 1) { return false; }
+          i = i + 1;
+        }
+        return true;
+      }
+      Result.Err(_) => { return false; }
+    }
+  }
+  match try_read_file(src) {
+    Result.Ok(content) => {
+      match fs_write_text(dst, content) {
+        Result.Ok(n) => { return true; }
+        Result.Err(_) => { return false; }
+      }
+    }
+    Result.Err(_) => { return false; }
+  }
+}
+
+fn ed_copy_tree(src: string, dst: string) -> bool {
+  return ed_copy_tree_depth(src, dst, 0);
+}
+
+fn ed_side_paste(ref e: Editor) {
+  if len(e.side_clip) == 0 {
+    e.message = "clipboard empty";
+    return;
+  }
+  let src = e.side_clip;
+  if !file_exists(src) && !fs_is_dir(src) {
+    e.side_clip = "";
+    e.side_clip_cut = false;
+    e.message = "source no longer exists";
+    return;
+  }
+  let base = ed_side_selected_dir(ref e);
+  if fs_is_dir(src) && ed_path_under(src, base) {
+    e.message = "cannot paste a folder into itself";
+    return;
+  }
+  let dst = fs_join(base, fs_name(src));
+  if file_exists(dst) || fs_is_dir(dst) {
+    e.message = "already exists: " + dst;
+    return;
+  }
+  if e.side_clip_cut {
+    if fs_rename(src, dst) != 0 {
+      e.message = "move failed: " + src;
+      return;
+    }
+    e.side_clip = "";
+    e.side_clip_cut = false;
+    ed_side_after_rename(ref e, src, dst);
+    e.message = "moved to " + dst;
+    return;
+  }
+  if !ed_copy_tree(src, dst) {
+    e.message = "copy failed: " + src;
+    return;
+  }
+  ed_side_expand_path(ref e, base);
+  ed_side_reload(ref e);
+  let at = ed_side_index_of(ref e, dst);
+  if at >= 0 { e.side_sel = at; }
+  e.message = "copied to " + dst;
+}
+
+fn ed_split_char(text: string, sep: int) -> List[string] {
+  let out = List[string]();
+  let start = 0;
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == sep {
+      push(ref out, text[start .. i]);
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  if start < len(text) || len(out) == 0 {
+    push(ref out, text[start .. len(text)]);
+  }
+  return out;
+}
+
+pub fn editor_default_config_path() -> string {
+  let p = env("NIB_CONFIG");
+  if len(p) > 0 { return editor_norm_path(p); }
+  let home = editor_norm_path(env("HOME"));
+  if len(home) > 0 { return home + "/.config/nib/config"; }
+  let app = editor_norm_path(env("APPDATA"));
+  if len(app) > 0 { return app + "/nib/config"; }
+  return "";
+}
+
+pub fn editor_default_state_path() -> string {
+  let p = env("NIB_STATE");
+  if len(p) > 0 { return editor_norm_path(p); }
+  let home = editor_norm_path(env("HOME"));
+  if len(home) > 0 { return home + "/.config/nib/state"; }
+  let app = editor_norm_path(env("APPDATA"));
+  if len(app) > 0 { return app + "/nib/state"; }
+  return "";
+}
+
+fn ed_parse_dec(s: string) -> int {
+  let v = 0;
+  let i = 0;
+  while i < len(s) {
+    let b = int(byte_at(s, i));
+    if b < 48 || b > 57 { return 0 - 1; }
+    v = v * 10 + (b - 48);
+    i = i + 1;
+  }
+  return v;
+}
+
+pub fn editor_load_config(ref e: Editor) {
+  if len(e.config_path) == 0 { return; }
+  match try_read_file(e.config_path) {
+    Result.Ok(text) => {
+      let lines = ed_split_char(text, 10);
+      let i = 0;
+      while i < len(lines) {
+        let line = text_trim(lines[i]);
+        if text_starts_with(line, "highlight=") {
+          let v = ed_parse_dec(line[10 .. len(line)]);
+          if v >= 0 { e.highlights = v; }
+        } else if text_starts_with(line, "watch_ms=") {
+          let v = ed_parse_dec(line[9 .. len(line)]);
+          if v >= 0 { e.watch_ms = v; }
+        }
+        i = i + 1;
+      }
+    }
+    Result.Err(_) => { }
+  }
+}
+
+pub fn editor_load_state(ref e: Editor) {
+  if len(e.state_path) == 0 { return; }
+  match try_read_file(e.state_path) {
+    Result.Ok(text) => {
+      let lines = ed_split_char(text, 10);
+      let i = 0;
+      while i < len(lines) {
+        let line = text_trim(lines[i]);
+        if len(line) > 0 {
+          let fields = ed_split_char(line, 124);
+          if len(fields) > 0 && get(ref fields, 0) == e.side_root {
+            let out = List[string]();
+            let j = 1;
+            while j < len(fields) {
+              let p = get(ref fields, j);
+              if len(p) > 0 { push(ref out, p); }
+              j = j + 1;
+            }
+            e.side_expanded = out;
+            return;
+          }
+        }
+        i = i + 1;
+      }
+    }
+    Result.Err(_) => { }
+  }
+}
+
+pub fn editor_save_state(ref e: Editor) {
+  if len(e.state_path) == 0 { return; }
+  let kept = "";
+  match try_read_file(e.state_path) {
+    Result.Ok(text) => {
+      let lines = ed_split_char(text, 10);
+      let i = 0;
+      while i < len(lines) {
+        let line = text_trim(lines[i]);
+        if len(line) > 0 {
+          let fields = ed_split_char(line, 124);
+          if len(fields) == 0 || get(ref fields, 0) != e.side_root {
+            kept = kept + line + "\n";
+          }
+        }
+        i = i + 1;
+      }
+    }
+    Result.Err(_) => { }
+  }
+  let row = e.side_root;
+  let expanded = e.side_expanded;
+  let j = 0;
+  while j < len(expanded) {
+    row = row + "|" + get(ref expanded, j);
+    j = j + 1;
+  }
+  ed_mkdir_p(ed_parent_dir(e.state_path));
+  let ignored = write_file(e.state_path, kept + row + "\n");
+}
+
+pub fn editor_refresh_sidebar(ref e: Editor) {
+  if !e.side_show { return; }
+  let old = e.message;
+  ed_side_reload(ref e);
+  if len(e.message) == 0 { e.message = old; }
+}
+
+pub fn editor_maybe_refresh(ref e: Editor) {
+  if !e.side_show || e.prompt_kind != P_NONE || e.watch_ms <= 0 { return; }
+  let now = clock_monotonic_us();
+  if now < 0 { return; }
+  if e.last_refresh_us == 0 {
+    e.last_refresh_us = now;
+    return;
+  }
+  if now - e.last_refresh_us >= e.watch_ms * 1000 {
+    e.last_refresh_us = now;
+    editor_refresh_sidebar(ref e);
+  }
+}
+
+fn ed_parse_uint(s: string, start: int, ref out_next: int) -> int {
+  let i = start;
+  let v = 0;
+  let any = false;
+  while i < len(s) {
+    let b = int(byte_at(s, i));
+    if b < 48 || b > 57 { break; }
+    v = v * 10 + (b - 48);
+    i = i + 1;
+    any = true;
+  }
+  out_next = i;
+  if !any { return 0 - 1; }
+  return v;
+}
+
+fn ed_mouse_click(ref e: Editor, ev: TuiEvent) -> int {
+  if ev.code != 0 { e.last_mouse_idx = 0 - 1; return ED_NONE; }
+  let n1 = 0;
+  let c1 = ed_parse_uint(ev.text, 0, ref n1);
+  if c1 < 1 || n1 >= len(ev.text) || byte_at(ev.text, n1) != 44 {
+    return ED_NONE;
+  }
+  let n2 = 0;
+  let r1 = ed_parse_uint(ev.text, n1 + 1, ref n2);
+  if r1 < 1 { return ED_NONE; }
+  let col = c1 - 1;
+  let row = r1 - 1;
+  if row < 1 || row >= e.view_rows - 1 { return ED_NONE; }
+  let side_w = e.view_cols;
+  if e.view_cols >= 60 { side_w = ed_side_width(e.view_cols); }
+  if e.side_show && (col < side_w || e.view_cols < 60) {
+    e.side_focus = true;
+    let idx = e.side_scroll + (row - 1);
+    if idx < 0 || idx >= len(e.side_paths) {
+      e.last_mouse_idx = 0 - 1;
+      return ED_NONE;
+    }
+    if e.last_mouse_idx == idx {
+      e.last_mouse_idx = 0 - 1;
+      let dirs = e.side_dirs;
+      let opens = e.side_open;
+      let paths = e.side_paths;
+      if dirs[idx] == 1 {
+        if opens[idx] == 1 {
+          ed_side_expand(ref e, idx, false);
+        } else {
+          ed_side_expand(ref e, idx, true);
+        }
+      } else {
+        ed_request_open(ref e, paths[idx]);
+      }
+      return ED_NONE;
+    }
+    e.side_sel = idx;
+    e.last_mouse_idx = idx;
+    return ED_NONE;
+  }
+  e.last_mouse_idx = 0 - 1;
+  if e.side_show && e.view_cols >= 60 && col == side_w {
+    return ED_NONE;
+  }
+  if e.side_show && e.view_cols < 60 {
+    return ED_NONE;
+  }
+  e.side_focus = false;
+  let clicked_row = e.scroll + (row - 1);
+  if clicked_row >= 0 && clicked_row < len(e.lines) {
+    e.row = clicked_row;
+    e.col = 0;
+    editor_clamp(ref e);
+  }
+  return ED_NONE;
+}
+
 fn ed_side_delete(ref e: Editor, target: string) {
+  ed_real_delete(ref e, target);
+}
+
+fn ed_real_delete(ref e: Editor, target: string) {
   let was_current = len(e.path) > 0 && ed_path_under(target, e.path);
-  let rc = fs_remove(target);
-  if rc != 0 {
-    e.message = "delete failed (folders must be empty): " + target;
+  if !ed_remove_tree(target) {
+    e.message = "delete failed: " + target;
     return;
   }
   if was_current {
@@ -1320,6 +1725,7 @@ fn ed_side_delete(ref e: Editor, target: string) {
   }
   e.side_expanded = out;
   ed_side_reload(ref e);
+  editor_save_state(ref e);
   e.message = "deleted " + target;
 }
 
@@ -1423,6 +1829,28 @@ fn ed_side_key(ref e: Editor, ev: TuiEvent) -> int {
       e.prompt_target = paths[e.side_sel];
       return ED_NONE;
     }
+    if key == "c" && n > 0 {
+      e.side_clip = paths[e.side_sel];
+      e.side_clip_cut = false;
+      e.message = "copied " + e.side_clip;
+      return ED_NONE;
+    }
+    if key == "x" && n > 0 {
+      e.side_clip = paths[e.side_sel];
+      e.side_clip_cut = true;
+      e.message = "cut " + e.side_clip;
+      return ED_NONE;
+    }
+    if key == "v" {
+      ed_side_paste(ref e);
+      return ED_NONE;
+    }
+    if key == "g" {
+      e.prompt_kind = P_ROOT;
+      e.prompt_text = e.side_root;
+      e.prompt_target = "";
+      return ED_NONE;
+    }
   }
   return ED_NONE;
 }
@@ -1456,6 +1884,7 @@ fn ed_prompt_line(ref e: Editor) -> string {
   if e.prompt_kind == P_NEW_FILE { return "New file: " + e.prompt_text; }
   if e.prompt_kind == P_NEW_FOLDER { return "New folder: " + e.prompt_text; }
   if e.prompt_kind == P_RENAME { return "Rename: " + e.prompt_text; }
+  if e.prompt_kind == P_ROOT { return "Go to directory: " + e.prompt_text; }
   return "";
 }
 
@@ -1473,7 +1902,7 @@ fn ed_prompt_hint(ref e: Editor) -> string {
   if e.prompt_kind == P_CONFIRM_OVERWRITE { return "y overwrite  n cancel"; }
   if e.prompt_kind == P_CONFIRM_DELETE { return "y delete  n cancel"; }
   if e.prompt_kind == P_NEW_FILE || e.prompt_kind == P_NEW_FOLDER ||
-     e.prompt_kind == P_RENAME {
+     e.prompt_kind == P_RENAME || e.prompt_kind == P_ROOT {
     return "Enter confirm  Esc cancel  Ctrl-U clear";
   }
   return "";
@@ -1604,6 +2033,23 @@ fn ed_confirm_key(ref e: Editor, ch: string) -> int {
 }
 
 fn ed_prompt_submit(ref e: Editor) -> int {
+  if e.prompt_kind == P_ROOT {
+    let p = editor_abs_path(e.prompt_text);
+    ed_clear_prompt_state(ref e);
+    if len(p) == 0 || !fs_is_dir(p) {
+      e.message = "not a directory: " + p;
+      return ED_NONE;
+    }
+    editor_save_state(ref e);
+    e.side_root = p;
+    let empty = List[string]();
+    e.side_expanded = empty;
+    editor_load_state(ref e);
+    ed_side_reload(ref e);
+    e.side_sel = 0;
+    e.message = "root " + p;
+    return ED_NONE;
+  }
   if e.prompt_kind == P_NEW_FILE || e.prompt_kind == P_NEW_FOLDER ||
      e.prompt_kind == P_RENAME {
     let kind = e.prompt_kind;
@@ -1813,6 +2259,7 @@ fn ed_prompt_apply(ref e: Editor, ev: TuiEvent) -> int {
 // ---------- event dispatch ----------
 pub fn editor_apply(ref e: Editor, ev: TuiEvent) -> int {
   e.message = "";
+  if ev.kind != TUI_MOUSE { e.last_mouse_idx = 0 - 1; }
   if ev.kind == TUI_SIGNAL {
     e.quit = true;
     e.message = "signal";
@@ -1820,6 +2267,9 @@ pub fn editor_apply(ref e: Editor, ev: TuiEvent) -> int {
   }
   if e.prompt_kind != P_NONE {
     return ed_prompt_apply(ref e, ev);
+  }
+  if ev.kind == TUI_MOUSE {
+    return ed_mouse_click(ref e, ev);
   }
   if ev.kind == TUI_PASTE_TEXT {
     ed_push_undo(ref e);
@@ -2078,6 +2528,70 @@ fn ed_side_render(ref e: Editor, ref surface: Surface, side: Rect) {
   }
 }
 
+fn ed_is_keyword(w: string) -> bool {
+  return w == "break" || w == "const" || w == "continue" || w == "else" ||
+         w == "enum" || w == "false" || w == "fn" || w == "for" ||
+         w == "if" || w == "import" || w == "in" || w == "let" ||
+         w == "match" || w == "parallel" || w == "pub" || w == "ref" ||
+         w == "resource" || w == "return" || w == "spawn" ||
+         w == "struct" || w == "true" || w == "unsafe" || w == "while";
+}
+
+fn ed_write_syntax(ref s: Surface, row: int, x0: int, line: string) -> int {
+  let x = x0;
+  let n = len(line);
+  let i = 0;
+  while i < n {
+    let b = int(byte_at(line, i));
+    if b == 47 && i + 1 < n && int(byte_at(line, i + 1)) == 47 {
+      return x + surface_write(ref s, row, x, line[i .. n], TS_DIM);
+    }
+    if b == 34 {
+      let j = i + 1;
+      let in_str = true;
+      while j < n && in_str {
+        let c = int(byte_at(line, j));
+        if c == 92 && j + 1 < n {
+          j = j + 2;
+        } else if c == 34 {
+          j = j + 1;
+          in_str = false;
+        } else {
+          j = j + 1;
+        }
+      }
+      x = x + surface_write(ref s, row, x, line[i .. j], TS_BOLD);
+      i = j;
+    } else if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 {
+      let j = i + 1;
+      let go = true;
+      while j < n && go {
+        let c = int(byte_at(line, j));
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+           (c >= 48 && c <= 57) || c == 95 {
+          j = j + 1;
+        } else {
+          go = false;
+        }
+      }
+      let w = line[i .. j];
+      let style = 0;
+      if ed_is_keyword(w) { style = TS_BOLD; }
+      x = x + surface_write(ref s, row, x, w, style);
+      i = j;
+    } else {
+      let w = 1;
+      if b >= 240 { w = 4; } else if b >= 224 { w = 3; } else if b >= 192 {
+        w = 2;
+      }
+      if i + w > n { w = 1; }
+      x = x + surface_write(ref s, row, x, line[i .. i + w], 0);
+      i = i + w;
+    }
+  }
+  return x;
+}
+
 pub fn editor_render(ref e: Editor, ref surface: Surface) {
   let rows = surface_rows(ref surface);
   let cols = surface_cols(ref surface);
@@ -2112,9 +2626,9 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
   }
   if e.side_show && len(e.side_root) > 0 {
     surface_write(ref surface, header.y, header.x,
-                  "nib 0.5  " + e.side_root, TS_BOLD);
+                  "nib 0.6  " + e.side_root, TS_BOLD);
   } else {
-    surface_write(ref surface, header.y, header.x, "nib 0.5", TS_BOLD);
+    surface_write(ref surface, header.y, header.x, "nib 0.6", TS_BOLD);
   }
   editor_update_scroll(ref e, body.h);
 
@@ -2151,7 +2665,11 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
       let x = body.x;
       x = x + surface_write(ref surface, body.y + r, x, label, TS_DIM);
       if !has_sel || ar < sel_sr || ar > sel_er {
-        x = x + surface_write(ref surface, body.y + r, x, line, 0);
+        if e.highlights == 1 {
+          x = ed_write_syntax(ref surface, body.y + r, x, line);
+        } else {
+          x = x + surface_write(ref surface, body.y + r, x, line, 0);
+        }
       } else {
         let a = 0;
         if ar == sel_sr { a = sel_sc; }
@@ -2201,7 +2719,7 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
     let hint = ed_prompt_hint(ref e);
     widget_status_bar(ref surface, status_area, prompt, hint, TS_INVERSE);
   } else if e.side_show && e.side_focus {
-    let right = "Enter open n new m dir r ren d del Esc edit  " + e.message;
+    let right = "Enter open n new m dir r ren d del c copy x cut v paste g root  " + e.message;
     widget_status_bar(ref surface, status_area, "Explorer", right, TS_INVERSE);
   } else {
     let name = e.path;
