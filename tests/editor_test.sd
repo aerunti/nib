@@ -28,7 +28,7 @@ fn main() {
     Result.Ok(n) => { check(n > 0, "save wrote bytes"); }
     Result.Err(err) => { die("save failed: " + err); }
   }
-  check(read_file(path) == "Hhello\nworl\n", "saved file matches");
+  check(read_file(path) == "Hhello\nworl", "saved file matches without added newline");
   check(!e.dirty, "save clears dirty flag");
 
   let surface = surface_new(6, 40);
@@ -151,6 +151,8 @@ fn main() {
   let ignored_2 = fs_remove(tree + "/b.txt");
   let ignored_3 = fs_remove(tree + "/new.txt");
   let ignored_4 = fs_remove(tree + "/q.txt");
+  let ignored_4b = fs_remove(tree + "/crlf.txt");
+  let ignored_4c = fs_remove(tree + "/lf.txt");
   let ignored_5 = fs_remove(tree + "/sub");
   let ignored_6 = fs_remove(tree);
   let made_root = fs_mkdir(tree);
@@ -284,7 +286,7 @@ fn main() {
   check(editor_apply(ref sa, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
         "submit save-as");
   check(sa.path == tree + "/new.txt" && !sa.dirty, "save-as updates path");
-  check(read_file(tree + "/new.txt") == "abc\n", "save-as wrote file");
+  check(read_file(tree + "/new.txt") == "abc", "save-as wrote file");
 
   let ov = editor_new(tree + "/new.txt", "NEW");
   check(editor_apply(ref ov, test_ctrl(15)) == ED_NONE, "ctrl-o save-as");
@@ -303,7 +305,7 @@ fn main() {
   check(editor_apply(ref ov, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
         "submit path");
   check(editor_apply(ref ov, test_key("y")) == ED_NONE, "accept overwrite");
-  check(ov.path == tree + "/a.txt" && read_file(tree + "/a.txt") == "NEW\n",
+  check(ov.path == tree + "/a.txt" && read_file(tree + "/a.txt") == "NEW",
         "overwrite saved new content");
 
   let sr = editor_new("", "alpha beta\nalpha");
@@ -365,13 +367,33 @@ fn main() {
   check(qf.prompt_kind == P_NONE && !qf.quit, "quit cancelled");
   check(editor_apply(ref qf, test_ctrl(24)) == ED_NONE, "quit dirty again");
   check(editor_apply(ref qf, test_key("s")) == ED_QUIT, "save then quit");
-  check(read_file(tree + "/q.txt") == "!Q\n" && qf.quit, "save-then-quit wrote");
+  check(read_file(tree + "/q.txt") == "!Q" && qf.quit, "save-then-quit wrote");
 
   let qd = editor_new("", "x");
   check(editor_apply(ref qd, test_key("y")) == ED_NONE, "dirty unnamed");
   check(editor_apply(ref qd, test_ctrl(24)) == ED_NONE, "quit unnamed dirty");
   check(editor_apply(ref qd, test_key("d")) == ED_QUIT, "discard quit");
   check(!qd.dirty && qd.quit, "discard clears dirty");
+
+  let crlf = editor_new(tree + "/crlf.txt", "a\r\nb\r\n");
+  check(crlf.nl == "\r\n" && crlf.final_newline, "crlf detected");
+  check(editor_text(ref crlf) == "a\nb", "crlf stripped from logical lines");
+  check(editor_apply(ref crlf, test_key("X")) == ED_NONE, "edit crlf");
+  match editor_save(ref crlf) {
+    Result.Ok(n) => { check(n == 7, "crlf byte count"); }
+    Result.Err(err) => { die("crlf save failed: " + err); }
+  }
+  check(read_file(tree + "/crlf.txt") == "Xa\r\nb\r\n", "crlf and final nl kept");
+  let lf = editor_new(tree + "/lf.txt", "a\nb");
+  check(lf.nl == "\n" && !lf.final_newline, "lf without trailing nl detected");
+  check(editor_apply(ref lf, test_key("X")) == ED_NONE, "edit lf");
+  match editor_save(ref lf) {
+    Result.Ok(n) => { check(n == 4, "lf byte count"); }
+    Result.Err(err) => { die("lf save failed: " + err); }
+  }
+  check(read_file(tree + "/lf.txt") == "Xa\nb", "missing final nl stays missing");
+  check(editor_is_binary_text("a" + str(rune(0)) + "b"), "binary detection");
+  check(!editor_is_binary_text("plain text"), "text is not binary");
 
   let pr = editor_new("", "alpha");
   check(editor_apply(ref pr, test_ctrl(23)) == ED_NONE, "search prompt open");
@@ -392,6 +414,8 @@ fn main() {
   let rm_2 = fs_remove(tree + "/b.txt");
   let rm_3 = fs_remove(tree + "/new.txt");
   let rm_4 = fs_remove(tree + "/q.txt");
+  let rm_4b = fs_remove(tree + "/crlf.txt");
+  let rm_4c = fs_remove(tree + "/lf.txt");
   let rm_5 = fs_remove(tree + "/sub");
   let rm_6 = fs_remove(tree);
   print("ok");

@@ -141,6 +141,11 @@ dest="$install_dir/nib"
 stage="$install_dir/.nib.tmp.$$"
 cp "$tmp/$asset" "$stage" || die "cannot copy binary to $install_dir"
 chmod 755 "$stage" || die "cannot chmod $stage"
+if [ "$os" = "Darwin" ]; then
+  command -v codesign >/dev/null 2>&1 || die "codesign is required on macOS"
+  codesign --force --sign - "$stage" >/dev/null 2>&1 \
+    || die "ad-hoc codesign failed for $asset"
+fi
 mv -f "$stage" "$dest" || die "cannot replace $dest"
 stage=""
 echo "nib: installed $dest"

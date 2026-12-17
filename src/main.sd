@@ -19,8 +19,22 @@ fn nib_abs_path(p: string) -> string {
   return fs_join(cwd(), p);
 }
 
+fn nib_norm_path(p: string) -> string {
+  let out = "";
+  let start = 0;
+  let i = 0;
+  while i < len(p) {
+    if byte_at(p, i) == 92 {
+      out = out + p[start .. i] + "/";
+      start = i + 1;
+    }
+    i = i + 1;
+  }
+  return out + p[start .. len(p)];
+}
+
 fn nib_usage() {
-  print("nib 0.2.0 — small nano-like terminal editor");
+  print("nib 0.3.0 — small nano-like terminal editor");
   print("");
   print("Usage: nib [--help] [--version] [FILE|DIR]");
   print("");
@@ -46,19 +60,32 @@ fn main() {
     arg_i = arg_i + 1;
   }
   if do_help { nib_usage(); return; }
-  if do_version { print("nib 0.2.0"); return; }
-  if isatty(0) != 1 { die("nib: stdin is not a terminal"); }
+  if do_version { print("nib 0.3.0"); return; }
+  path = nib_norm_path(path);
   let is_dir = false;
   if len(path) > 0 && fs_is_dir(path) { is_dir = true; }
   let text = "";
+  let open_error = "";
   if len(path) > 0 && !is_dir {
     match try_read_file(path) {
-      Result.Ok(content) => { text = content; }
-      Result.Err(err) => { text = ""; }
+      Result.Ok(content) => {
+        if editor_is_binary_text(content) {
+          open_error = "refusing binary file: " + path;
+        } else {
+          text = content;
+        }
+      }
+      Result.Err(err) => {
+        if file_exists(path) { open_error = "open failed: " + err; }
+      }
     }
   }
 
   let e = editor_new(path, text);
+  if len(open_error) > 0 {
+    e = editor_new("", "");
+    e.message = open_error;
+  }
   if is_dir {
     e = editor_new("", "");
     e.side_root = path;
@@ -68,7 +95,7 @@ fn main() {
   let s = tui_session_new();
   match tui_session_start(ref s) {
     Result.Ok(v) => {}
-    Result.Err(err) => { die("nib: " + err); }
+    Result.Err(err) => { die("nib: terminal required: " + err); }
   }
 
   let rows = tui_rows(ref s);

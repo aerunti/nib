@@ -35,9 +35,11 @@ directory (`--link-dir DIR` on Unix; `-LinkDir DIR` on Windows).
   same `NIB_*` environment variables; `irm ... | iex` runs with defaults, so
   download and run `tools/install.ps1` directly to pass flags.
 
-Release `v0.2.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
+Release `v0.3.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
 `nib-macos-x86_64`, `nib-windows-x86_64.exe` and `SHA256SUMS`; the one-liners
-above install from the latest release.
+above install from the latest release. On macOS the installer applies an
+ad-hoc `codesign --force --sign -` to the staged binary (Apple Silicon refuses
+unsigned Mach-O binaries).
 
 Offline installer test: `sh tests/install_test.sh` (Linux x86-64).
 
@@ -65,8 +67,8 @@ $SEEDC src/main.sd build/nib-windows.exe windows
 ```
 
 Usage: `nib [--help] [--version] [FILE|DIR]`. A directory argument opens the
-sidebar rooted there. A non-TTY stdin fails with a clear message instead of
-corrupting the terminal.
+sidebar rooted there. Non-TTY startup fails through the PTY session with a
+clear `terminal required` error instead of corrupting the terminal.
 
 ## Keys
 
@@ -110,7 +112,7 @@ Prompts and dialogs:
   the Save As prompt and then completes the pending action
 
 The status bar shows the file name, `*` when dirty, cursor position and hints;
-the header shows `nib 0.2` and, when open, the sidebar root path.
+the header shows `nib 0.3` and, when open, the sidebar root path.
 
 ## Scope and limits
 
@@ -118,17 +120,25 @@ the header shows `nib 0.2` and, when open, the sidebar root path.
   literal prompt (not incremental/live, no regex or reverse search); replace
   replaces all occurrences (no single-match confirmation). Undo/redo stores
   text snapshots per edit event (bounded to 100), not grouped word edits.
-- Save normalizes line endings to LF and writes a trailing newline; CRLF and
-  trailing-newline preservation are still open (`PRD.md` M2).
+- Save preserves the file's line-ending style (LF or CRLF) and whether it
+  ended with a trailing newline; empty new buffers default to LF + trailing
+  newline. Files containing NUL bytes are refused as binary; open errors are
+  reported instead of silently truncating. Mixed CRLF/LF files normalize to
+  CRLF on save.
 - Sidebar is read-only navigation: no create/rename/delete/drag, no file
   watcher, no Windows drive switcher, no mouse; the tree uses lazy `fs_list`
-  and `stat`.
+  and `stat`. Backslash command-line paths are normalized on Windows; drive
+  roots/UNC paths are not deeply exercised yet.
 - No tabs, split panes, syntax highlighting, config file or system clipboard
   (internal clipboard only; no OSC 52).
 - One column per Unicode scalar; CJK/emoji widths are not modeled yet.
 - Terminal restore is explicit on normal exit, handled I/O errors and caught
-  signals on Linux. Native macOS PTY and Windows ConPTY gates, and the
-  SIGSEGV/SIGABRT guard beyond the existing Linux signal path, remain open in
-  `PRD.md` M2 and `roadmap_tui.md`.
-- Linux PTY smoke (`tests/pty_test.py`) covers editing, save, restore,
-  `SIGTERM`/`SIGABRT`, and the sidebar open/expand/open-file/hide flow.
+  signals. Native PTY/ConPTY coverage exists on Linux, macOS arm64/x86-64 and
+  Windows x86-64; legacy Windows consoles without VT/ConPTY are unsupported,
+  and the SIGSEGV/SIGABRT guard outside the tested `--abort` path remains open
+  in `PRD.md` M2 and `roadmap_tui.md`.
+- `tests/pty_test.py` (Linux/macOS) and `tests/conpty_test.py` (Windows) cover
+  editing, save, restore, signals where available, and the sidebar
+  open/expand/open-file/hide flow; `tests/editor_test.sd` covers CRLF/trailing
+  newline fidelity, binary detection, prompts, search/replace, sidebar model
+  and undo/redo.

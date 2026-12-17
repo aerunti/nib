@@ -274,8 +274,118 @@ def main():
     for handle in (in_read, in_write, out_read, out_write):
         k32.CloseHandle(handle)
     os.unlink(path)
+    if not sidebar_case(binary):
+        ok = False
     print("conpty_test: ok" if ok else "conpty_test: FAILED")
     sys.exit(0 if ok else 1)
+
+
+def sidebar_case(binary):
+    """ConPTY sidebar smoke: Ctrl-T, expand, open nested file, hide, quit."""
+    root = tempfile.mkdtemp(prefix="nib-win-tree-")
+    os.mkdir(os.path.join(root, "sub"))
+    for rel, data in (("a.txt", b"A"), ("b.txt", b"B"),
+                      (os.path.join("sub", "c.txt"), b"C")):
+        with open(os.path.join(root, rel), "wb") as handle:
+            handle.write(data)
+    path = os.path.join(root, "a.txt")
+
+    in_read = wintypes.HANDLE()
+    in_write = wintypes.HANDLE()
+    out_read = wintypes.HANDLE()
+    out_write = wintypes.HANDLE()
+    sa = SECURITY_ATTRIBUTES()
+    sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
+    sa.lpSecurityDescriptor = None
+    sa.bInheritHandle = True
+    check(k32.CreatePipe(ctypes.byref(in_read), ctypes.byref(in_write),
+                         ctypes.byref(sa), 0), "input pipe failed")
+    check(k32.CreatePipe(ctypes.byref(out_read), ctypes.byref(out_write),
+                         ctypes.byref(sa), 0), "output pipe failed")
+    size = COORD(60, 12)
+    pseudo = wintypes.HANDLE()
+    hr = k32.CreatePseudoConsole(size, in_read, out_write, 0,
+                                ctypes.byref(pseudo))
+    check(hr >= 0, "CreatePseudoConsole failed: HRESULT=%d" % hr)
+    attr_size = wintypes.DWORD(0)
+    k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+    attrs = ctypes.create_string_buffer(attr_size.value)
+    check(k32.InitializeProcThreadAttributeList(attrs, 1, 0,
+                                                ctypes.byref(attr_size)),
+          "InitializeProcThreadAttributeList failed")
+    check(k32.UpdateProcThreadAttribute(attrs, 0,
+                                        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                        ctypes.byref(pseudo),
+                                        ctypes.sizeof(pseudo), None, None),
+          "UpdateProcThreadAttribute failed")
+    si = STARTUPINFOEXW()
+    si.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+    si.StartupInfo.dwFlags = 0x00000100
+    si.StartupInfo.hStdInput = in_read
+    si.StartupInfo.hStdOutput = out_write
+    si.StartupInfo.hStdError = out_write
+    si.lpAttributeList = ctypes.cast(attrs, ctypes.c_void_p)
+    pi = PROCESS_INFORMATION()
+    cmd = ctypes.create_unicode_buffer('"%s" "%s"' % (binary, path))
+    created = k32.CreateProcessW(None, cmd, None, None, True,
+                                 EXTENDED_STARTUPINFO_PRESENT, None, None,
+                                 ctypes.byref(si.StartupInfo), ctypes.byref(pi))
+    check(created, "CreateProcessW failed: %d" % ctypes.get_last_error())
+
+    out = drain(out_read, 1.0)
+
+    def send(data):
+        nonlocal out
+        write_pipe(in_write, data)
+        out += drain(out_read, 0.4)
+
+    def lines():
+        return [line.rstrip() for line in render(out, 12, 60)]
+
+    ok = True
+
+    def expect(condition, message):
+        nonlocal ok
+        if not condition:
+            print("FAIL: " + message)
+            ok = False
+
+    send(b"\x14")
+    screen = lines()
+    expect(any("Explorer" in line for line in screen), "sidebar status missing")
+    expect(any("> sub" in line for line in screen), "sidebar tree missing")
+    send(b"\x1b[A")
+    send(b"\x1b[C")
+    screen = lines()
+    expect(any("v sub" in line for line in screen), "expanded folder missing")
+    send(b"\x1b[B")
+    screen = lines()
+    expect(any("c.txt" in line for line in screen), "nested file missing")
+    send(b"\r")
+    screen = lines()
+    expect(any("1 C" in line for line in screen), "opened file not rendered: %r" % screen[1])
+    send(b"\x14")
+    screen = lines()
+    expect("1 C" in screen[1], "editor not full width: %r" % screen[1])
+    send(b"\x18")
+    wait = k32.WaitForSingleObject(pi.hProcess, 5000)
+    expect(wait == WAIT_OBJECT_0, "sidebar run did not exit")
+    code = wintypes.DWORD(0)
+    k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+    out += drain(out_read, 0.4)
+    expect(code.value == 0, "sidebar exit code %d" % code.value)
+    expect(b"\x1b[?1049l" in out, "sidebar run did not restore terminal")
+
+    k32.CloseHandle(pseudo)
+    k32.CloseHandle(pi.hThread)
+    k32.CloseHandle(pi.hProcess)
+    for handle in (in_read, in_write, out_read, out_write):
+        k32.CloseHandle(handle)
+    for rel in ("a.txt", "b.txt", os.path.join("sub", "c.txt")):
+        os.unlink(os.path.join(root, rel))
+    os.rmdir(os.path.join(root, "sub"))
+    os.rmdir(root)
+    return ok
 
 
 if __name__ == "__main__":

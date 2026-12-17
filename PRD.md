@@ -1,7 +1,7 @@
 # nib — Product Requirements Document
 
-**Status:** v0.2.0 implemented (2026-12-17): M0, M1 and M3 landed; M2 parity
-gaps remain (CRLF/trailing-newline fidelity, native macOS/Windows PTY gates).
+**Status:** v0.3.0 implemented (2026-12-17): M0, M1, M3 and the M2 fidelity +
+native PTY/ConPTY gates landed. Remaining M2/M5 gaps are listed per milestone.
 **Name:** `nib` (product, binary, repository and package; renamed from
 `seed-editor` on 2026-12-17).  
 **One line:** a small, cross-platform terminal text editor for people who would
@@ -237,6 +237,9 @@ accepted on Windows too). Only the existing `pty` backend differs per target.
     `DIR/nib -> <install_dir>/nib` instead of editing profiles; `DIR` must
     already exist, and an unrelated existing entry is replaced only with
     `--force`; warns if `DIR` is not on `PATH`.
+- macOS: `install.sh` runs `codesign --force --sign -` on the staged binary
+  before the atomic rename (Apple Silicon rejects unsigned Mach-O binaries);
+  a failure aborts before replacing the installed copy.
 - Windows [`tools/install.ps1`](tools/install.ps1) (PowerShell 7, also valid
   for `irm ... | iex` with defaults; options `-InstallDir`, `-LinkDir`,
   `-NoModifyPath`, `-Force` or the `NIB_*` environment variables):
@@ -277,7 +280,8 @@ checks for macOS and Windows.
       mode, focus indicator and sidebar key hints.
 - [x] `Ctrl-T` toggle, focus handoff (`Esc`, Enter on file), buffer/cursor/
       selection untouched by toggling; help overlay and status keys updated.
-- [x] Manual `nib_DIR` browsing, `--help`, `--version`, non-TTY guard.
+- [x] Manual `nib_DIR` browsing, `--help`, `--version`, terminal-required
+      startup error for non-TTY stdio.
 - [x] Tests: tree model unit tests with temp fixtures, layout/snapshot tests
       for wide+narrow+scroll, Linux PTY smoke covering toggle/open/save/exit
       (sidebar open/expand/open-file/hide added to `tests/pty_test.py`).
@@ -290,12 +294,16 @@ checks for macOS and Windows.
 - [x] Unsaved-changes prompt (`Save / Discard / Cancel`) on quit and on opening
       another file from the sidebar; unnamed-buffer save path prompt with
       overwrite confirmation (letters `s`/`d`/`c`; `y/n` for overwrite).
-- [ ] Line-ending and trailing-newline fidelity; binary/file-read diagnostics.
-- [ ] Native macOS PTY gate and Windows ConPTY gate for sidebar + editor;
-      document console-without-VT behaviour; Windows path/root edge cases
-      (drive root, UNC display) tested.
-- [ ] Terminal restoration on all signal/error paths verified on each target
-      (Linux PTY smoke including SIGTERM/SIGABRT is green).
+- [x] Line-ending and trailing-newline fidelity; binary/file-read diagnostics
+      (LF/CRLF and final-newline preserved; NUL files refused; open errors shown).
+- [x] Native macOS PTY gates (Mac mini arm64, MacBook x86-64) and Windows
+      ConPTY gate covering editor + sidebar flow; macOS install signs ad-hoc
+      (`codesign --sign -`); legacy console without VT documented unsupported.
+- [x] Backslash command-line paths normalized on Windows; terminal restoration
+      verified in native PTY/ConPTY runs on normal exit/errors and tested signal
+      paths (Linux SIGTERM/SIGABRT).
+- [ ] Windows drive-root/UNC display and console-without-VT fallback; SIGSEGV
+      guard beyond the tested signal paths.
 - **Done when:** the same sidebar/edit/save smoke passes natively on Linux,
   macOS and Windows, and dirty/open guards behave identically.
 
@@ -321,12 +329,14 @@ checks for macOS and Windows.
 - [x] Offline Unix installer tests (`tests/install_test.sh`) on `sh`/`dash`;
       PowerShell test pending a Windows runner.
 - [x] Publish release artifacts and `SHA256SUMS` for Linux x86-64, macOS
-      arm64/x86-64, Windows x86-64 (releases `v0.1.0` and `v0.2.0`, 2026-12-17;
-      assets named `nib-<target>`).
+      arm64/x86-64, Windows x86-64 (releases `v0.1.0`, `v0.2.0`, `v0.3.0`,
+      2026-12-17; assets named `nib-<target>`).
 - [x] README install docs: one-liners per platform, options and asset names;
       raw/release URLs point to `aerunti/nib`.
-- [x] Publish `v0.2.0` so the one-liners resolve; macOS/Windows assets are
-      cross-compiled and native gates remain on the M2 roadmap.
+- [x] Publish `v0.3.0` so the one-liners resolve; macOS assets are ad-hoc
+      signed by the installer before the atomic rename.
+- [x] PowerShell installer exercised on the native Windows host against the
+      published release (download, SHA-256, install, `--version`).
 - **Done when:** a fresh user on each platform installs `nib` into a directory
   of choice, can run `nib` from a new shell either through PATH or a link, and
   a corrupted download leaves the previous version intact.
@@ -349,12 +359,11 @@ checks for macOS and Windows.
 - **Unsaved-changes prompt** adds a modal input/focus state; it must not leak
   keys into the buffer and needs snapshot tests.
 - **Installer release assets:** the one-liners install from the latest release
-  tag (`v0.2.0`). New builds must publish all four target binaries and
-  `SHA256SUMS`; macOS and Windows assets are cross-compiled until native M2
-  gates run.
-- **Save fidelity:** save currently normalizes to LF with a trailing newline;
-  CRLF/trailing-newline preservation stays on M2 before presenting nib as a
-  byte-safe editor for arbitrary existing files.
+  tag (`v0.3.0`). New builds must publish all four target binaries and
+  `SHA256SUMS`; macOS arm64 assets need the installer's ad-hoc signing step.
+- **Save fidelity:** LF/CRLF and trailing-newline state are preserved for
+  ordinary LF/CRLF files; mixed line endings collapse to CRLF. Windows
+  drive-root/UNC sidebar paths and legacy non-VT consoles remain gaps.
 - **Sidebar breadth:** read-only navigation is shipped; file operations,
   Windows drive switching, a watcher and mouse remain out of v1 (M5).
 

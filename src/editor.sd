@@ -38,6 +38,8 @@ pub struct Editor {
   anchor_row: int;
   anchor_col: int;
   sel_active: bool;
+  nl: string;
+  final_newline: bool;
   side_show: bool;
   side_focus: bool;
   side_root: string;
@@ -95,7 +97,9 @@ fn ed_split(text: string) -> List[string] {
   let i = 0;
   while i < len(text) {
     if byte_at(text, i) == 10 {
-      push(ref lines, text[start .. i]);
+      let end = i;
+      if end > start && byte_at(text, end - 1) == 13 { end = end - 1; }
+      push(ref lines, text[start .. end]);
       start = i + 1;
     }
     i = i + 1;
@@ -103,6 +107,42 @@ fn ed_split(text: string) -> List[string] {
   if start < len(text) { push(ref lines, text[start .. len(text)]); }
   if len(lines) == 0 { push(ref lines, ""); }
   return lines;
+}
+
+fn ed_detect_nl(text: string) -> string {
+  let i = 0;
+  while i + 1 < len(text) {
+    if byte_at(text, i) == 13 && byte_at(text, i + 1) == 10 {
+      return "\r\n";
+    }
+    i = i + 1;
+  }
+  return "\n";
+}
+
+fn ed_has_final_nl(text: string) -> bool {
+  if len(text) == 0 { return true; }
+  return byte_at(text, len(text) - 1) == 10;
+}
+
+pub fn editor_is_binary_text(text: string) -> bool {
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 0 { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn ed_join_with(lines: List[string], nl: string) -> string {
+  let out = "";
+  let i = 0;
+  while i < len(lines) {
+    out = out + ed_get(lines, i);
+    if i + 1 < len(lines) { out = out + nl; }
+    i = i + 1;
+  }
+  return out;
 }
 
 fn ed_set(ref e: Editor, i: int, text: string) {
@@ -130,6 +170,8 @@ fn ed_line(ref e: Editor) -> string {
 
 pub fn editor_new(path: string, text: string) -> Editor {
   let lines = ed_split(text);
+  let nl = ed_detect_nl(text);
+  let final_nl = ed_has_final_nl(text);
   let side_root = fs_parent(path);
   if len(side_root) == 0 { side_root = "."; }
   return Editor {
@@ -146,6 +188,8 @@ pub fn editor_new(path: string, text: string) -> Editor {
     anchor_row: 0,
     anchor_col: 0,
     sel_active: false,
+    nl: nl,
+    final_newline: final_nl,
     side_show: false,
     side_focus: false,
     side_root: side_root,
@@ -899,7 +943,12 @@ fn ed_side_ascend(ref e: Editor) {
   let current = e.side_root;
   let parent = fs_parent(current);
   if len(parent) == 0 {
-    if current == "." || current == "/" {
+    let is_root = current == "." || current == "/";
+    if len(current) == 2 && byte_at(current, 1) == 58 { is_root = true; }
+    if len(current) == 3 && byte_at(current, 1) == 58 && byte_at(current, 2) == 47 {
+      is_root = true;
+    }
+    if is_root {
       e.message = "sidebar: at filesystem root";
       return;
     }
@@ -954,7 +1003,13 @@ fn ed_finish_open(ref e: Editor, path: string) {
 fn ed_load_file(ref e: Editor, path: string) -> bool {
   match try_read_file(path) {
     Result.Ok(content) => {
+      if editor_is_binary_text(content) {
+        e.message = "refusing binary file: " + path;
+        return false;
+      }
       e.path = path;
+      e.nl = ed_detect_nl(content);
+      e.final_newline = ed_has_final_nl(content);
       e.lines = ed_split(content);
       e.row = 0;
       e.col = 0;
@@ -1476,12 +1531,18 @@ pub fn editor_apply(ref e: Editor, ev: TuiEvent) -> int {
 
 pub fn editor_save(ref e: Editor) -> Result[int, string] {
   let lines = e.lines;
-  let text = ed_join(lines);
-  if len(text) > 0 { text = text + "\n"; }
-  write_file(e.path, text);
-  e.dirty = false;
-  e.message = "saved " + e.path;
-  return Result.Ok(len(text));
+  let text = ed_join_with(lines, e.nl);
+  if e.final_newline && len(text) > 0 { text = text + e.nl; }
+  match fs_write_text(e.path, text) {
+    Result.Ok(n) => {
+      e.dirty = false;
+      e.message = "saved " + e.path;
+      return Result.Ok(len(text));
+    }
+    Result.Err(err) => {
+      return Result.Err("save failed: " + err);
+    }
+  }
 }
 
 fn ed_digits(n: int) -> int {
@@ -1609,9 +1670,9 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
   }
   if e.side_show && len(e.side_root) > 0 {
     surface_write(ref surface, header.y, header.x,
-                  "nib 0.2  " + e.side_root, TS_BOLD);
+                  "nib 0.3  " + e.side_root, TS_BOLD);
   } else {
-    surface_write(ref surface, header.y, header.x, "nib 0.2", TS_BOLD);
+    surface_write(ref surface, header.y, header.x, "nib 0.3", TS_BOLD);
   }
   editor_update_scroll(ref e, body.h);
 

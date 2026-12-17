@@ -373,12 +373,12 @@ def sidebar_case(binary):
 
     def send(data):
         os.write(fd, data)
-        drain(0.2)
+        drain(0.3)
 
     def lines():
         return [line.rstrip() for line in render(out, rows, cols)]
 
-    drain(0.6)
+    drain(1.0)
     ok = True
 
     def check(condition, message):
