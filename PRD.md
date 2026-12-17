@@ -390,12 +390,13 @@ checks for macOS and Windows.
   Lazy loading and a pure tree model keep it testable without a PTY.
 - **Unsaved-changes prompt** adds a modal input/focus state; it must not leak
   keys into the buffer and needs snapshot tests.
-- **Installer release assets:** the one-liners install from the latest release
-  tag (`v0.6.0`). New builds must publish all four target binaries and
+- **Installer release assets:** `tools/install.sd` installs from the latest
+  release tag (`v0.6.0`). New builds must publish all four target binaries and
   `SHA256SUMS`; macOS arm64 assets need the installer's ad-hoc signing step.
 - **Save fidelity:** LF/CRLF and trailing-newline state are preserved for
   ordinary LF/CRLF files; mixed line endings collapse to CRLF. Windows
-  drive-root/UNC sidebar paths and legacy non-VT consoles remain gaps.
+  drive/UNC roots work through path normalization and the `g` root picker;
+  legacy non-VT consoles are unsupported.
 - **File operations:** recursive delete/copy use Seed `fs` helpers only; copy
   dereferences symlinks and stops at depth 32, and failed copies are not
   rolled back. Delete unlinks non-directory entries first, protecting against
