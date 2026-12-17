@@ -395,6 +395,60 @@ fn main() {
   check(editor_is_binary_text("a" + str(rune(0)) + "b"), "binary detection");
   check(!editor_is_binary_text("plain text"), "text is not binary");
 
+  // live incremental search, reverse preview, cancel restore, selection undo
+  let live = editor_new("", "alpha beta\nalpha");
+  check(editor_apply(ref live, test_ctrl(23)) == ED_NONE, "open live search");
+  check(editor_apply(ref live, test_key("alpha")) == ED_NONE, "type live query");
+  check(live.prompt_kind == P_SEARCH && live.row == 0 && live.col == 5 &&
+        live.sel_active && live.anchor_row == 0 && live.anchor_col == 0,
+        "live preview selects first match");
+  check(editor_apply(ref live, test_ctrl(16)) == ED_NONE, "ctrl-p prev search");
+  check(live.row == 1 && live.col == 5 && live.anchor_row == 1 &&
+        live.anchor_col == 0, "reverse preview wraps to last match");
+  check(editor_apply(ref live, test_ctrl(14)) == ED_NONE, "ctrl-n forward search");
+  check(live.row == 0 && live.col == 5 && live.anchor_row == 0 &&
+        live.anchor_col == 0, "forward preview returns first match");
+  check(editor_apply(ref live, test_event(TUI_KEY, TUI_ESC, "")) == ED_NONE,
+        "cancel live search");
+  check(live.prompt_kind == P_NONE && live.row == 0 && live.col == 0 &&
+        !live.sel_active, "cancel restores search origin");
+
+  let ls = editor_new("", "alpha beta");
+  check(editor_apply(ref ls, test_event_mod(TUI_KEY, TUI_RIGHT, "",
+      TUI_MOD_CTRL | TUI_MOD_SHIFT)) == ED_NONE, "select alpha for cancel");
+  check(ls.sel_active && ls.col == 5, "alpha selected");
+  check(editor_apply(ref ls, test_ctrl(23)) == ED_NONE, "open search selection");
+  check(editor_apply(ref ls, test_key("beta")) == ED_NONE, "preview beta");
+  check(ls.anchor_col == 6 && ls.col == 10 && ls.sel_active, "preview selects beta");
+  check(editor_apply(ref ls, test_event(TUI_KEY, TUI_ESC, "")) == ED_NONE,
+        "cancel preview keeps selection");
+  check(ls.sel_active && ls.anchor_col == 0 && ls.col == 5,
+        "cancel restores previous selection");
+
+  let bw = editor_new("", "one two one");
+  bw.col = 11;
+  check(editor_apply(ref bw, test_ctrl(23)) == ED_NONE, "open search at end");
+  check(editor_apply(ref bw, test_key("one")) == ED_NONE, "type query at end");
+  check(bw.anchor_col == 0 && bw.col == 3, "forward preview wraps to first");
+  check(editor_apply(ref bw, test_ctrl(16)) == ED_NONE, "previous from end");
+  check(bw.anchor_col == 8 && bw.col == 11, "previous finds match before cursor");
+  check(editor_apply(ref bw, test_event(TUI_KEY, TUI_ENTER, "")) == ED_NONE,
+        "accept previous match");
+  check(bw.prompt_kind == P_NONE && bw.sel_active && bw.anchor_col == 8 &&
+        bw.col == 11, "accepted backward match kept");
+
+  let us = editor_new("", "hello world");
+  check(editor_apply(ref us, test_event_mod(TUI_KEY, TUI_RIGHT, "",
+      TUI_MOD_CTRL | TUI_MOD_SHIFT)) == ED_NONE, "select hello for undo");
+  check(us.sel_active && us.anchor_col == 0 && us.col == 5, "hello selected");
+  check(editor_apply(ref us, test_key("Z")) == ED_NONE, "replace selection");
+  check(editor_text(ref us) == "Z world" && !us.sel_active, "selection replaced");
+  check(editor_apply(ref us, test_ctrl(26)) == ED_NONE, "undo replacement");
+  check(editor_text(ref us) == "hello world" && us.sel_active &&
+        us.anchor_col == 0 && us.col == 5, "undo restores selection");
+  check(editor_apply(ref us, test_ctrl(25)) == ED_NONE, "redo replacement");
+  check(editor_text(ref us) == "Z world" && !us.sel_active, "redo restores edit");
+
   let pr = editor_new("", "alpha");
   check(editor_apply(ref pr, test_ctrl(23)) == ED_NONE, "search prompt open");
   let psurf = surface_new(8, 50);

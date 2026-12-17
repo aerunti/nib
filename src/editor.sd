@@ -58,13 +58,26 @@ pub struct Editor {
   after_prompt: int;
   pending_open: string;
   search_last: string;
+  search_preview: bool;
+  search_backward: bool;
+  search_orig_row: int;
+  search_orig_col: int;
+  search_orig_sel: int;
+  search_orig_ar: int;
+  search_orig_ac: int;
   replace_last: string;
   undo_text: List[string];
   undo_row: List[int];
   undo_col: List[int];
+  undo_sel: List[int];
+  undo_ar: List[int];
+  undo_ac: List[int];
   redo_text: List[string];
   redo_row: List[int];
   redo_col: List[int];
+  redo_sel: List[int];
+  redo_ar: List[int];
+  redo_ac: List[int];
   view_rows: int;
   view_cols: int;
 }
@@ -208,13 +221,26 @@ pub fn editor_new(path: string, text: string) -> Editor {
     after_prompt: 0,
     pending_open: "",
     search_last: "",
+    search_preview: false,
+    search_backward: false,
+    search_orig_row: 0,
+    search_orig_col: 0,
+    search_orig_sel: 0,
+    search_orig_ar: 0,
+    search_orig_ac: 0,
     replace_last: "",
     undo_text: List[string](),
     undo_row: List[int](),
     undo_col: List[int](),
+    undo_sel: List[int](),
+    undo_ar: List[int](),
+    undo_ac: List[int](),
     redo_text: List[string](),
     redo_row: List[int](),
     redo_col: List[int](),
+    redo_sel: List[int](),
+    redo_ar: List[int](),
+    redo_ac: List[int](),
     view_rows: 24,
     view_cols: 80
   };
@@ -566,22 +592,39 @@ fn ed_drop_last_int(items: List[int]) -> List[int] {
   return out;
 }
 
+fn ed_sel_flag(ref e: Editor) -> int {
+  if e.sel_active { return 1; }
+  return 0;
+}
+
 fn ed_clear_redo(ref e: Editor) {
   let a = List[string]();
   let b = List[int]();
   let c = List[int]();
+  let d = List[int]();
+  let f = List[int]();
+  let g = List[int]();
   e.redo_text = a;
   e.redo_row = b;
   e.redo_col = c;
+  e.redo_sel = d;
+  e.redo_ar = f;
+  e.redo_ac = g;
 }
 
 fn ed_reset_history(ref e: Editor) {
   let a = List[string]();
   let b = List[int]();
   let c = List[int]();
+  let d = List[int]();
+  let f = List[int]();
+  let g = List[int]();
   e.undo_text = a;
   e.undo_row = b;
   e.undo_col = c;
+  e.undo_sel = d;
+  e.undo_ar = f;
+  e.undo_ac = g;
   ed_clear_redo(ref e);
 }
 
@@ -589,17 +632,29 @@ fn ed_push_undo(ref e: Editor) {
   let texts = e.undo_text;
   let rows = e.undo_row;
   let cols = e.undo_col;
+  let sels = e.undo_sel;
+  let ars = e.undo_ar;
+  let acs = e.undo_ac;
   push(ref texts, ed_join(e.lines));
   push(ref rows, e.row);
   push(ref cols, e.col);
+  push(ref sels, ed_sel_flag(ref e));
+  push(ref ars, e.anchor_row);
+  push(ref acs, e.anchor_col);
   if len(texts) > ED_HISTORY_MAX {
     texts = ed_drop_first_str(texts);
     rows = ed_drop_first_int(rows);
     cols = ed_drop_first_int(cols);
+    sels = ed_drop_first_int(sels);
+    ars = ed_drop_first_int(ars);
+    acs = ed_drop_first_int(acs);
   }
   e.undo_text = texts;
   e.undo_row = rows;
   e.undo_col = cols;
+  e.undo_sel = sels;
+  e.undo_ar = ars;
+  e.undo_ac = acs;
   ed_clear_redo(ref e);
 }
 
@@ -609,29 +664,53 @@ fn ed_undo(ref e: Editor) {
   let rt = e.redo_text;
   let rr = e.redo_row;
   let rc = e.redo_col;
+  let rs = e.redo_sel;
+  let ra = e.redo_ar;
+  let rb = e.redo_ac;
   push(ref rt, ed_join(e.lines));
   push(ref rr, e.row);
   push(ref rc, e.col);
+  push(ref rs, ed_sel_flag(ref e));
+  push(ref ra, e.anchor_row);
+  push(ref rb, e.anchor_col);
   e.redo_text = rt;
   e.redo_row = rr;
   e.redo_col = rc;
+  e.redo_sel = rs;
+  e.redo_ar = ra;
+  e.redo_ac = rb;
   let rows = e.undo_row;
   let cols = e.undo_col;
+  let sels = e.undo_sel;
+  let ars = e.undo_ar;
+  let acs = e.undo_ac;
   let n = len(texts) - 1;
   let prev = texts[n];
   let pr = rows[n];
   let pc = cols[n];
+  let ps = sels[n];
+  let pa = ars[n];
+  let pb = acs[n];
   texts = ed_drop_last_str(texts);
   rows = ed_drop_last_int(rows);
   cols = ed_drop_last_int(cols);
+  sels = ed_drop_last_int(sels);
+  ars = ed_drop_last_int(ars);
+  acs = ed_drop_last_int(acs);
   e.undo_text = texts;
   e.undo_row = rows;
   e.undo_col = cols;
+  e.undo_sel = sels;
+  e.undo_ar = ars;
+  e.undo_ac = acs;
   e.lines = ed_split(prev);
   e.row = pr;
   e.col = pc;
-  e.scroll = 0;
+  e.anchor_row = pa;
+  e.anchor_col = pb;
   e.sel_active = false;
+  if ps == 1 { e.sel_active = true; }
+  e.scroll = 0;
   e.dirty = true;
   e.message = "undo";
   editor_clamp(ref e);
@@ -643,44 +722,72 @@ fn ed_redo(ref e: Editor) {
   let ut = e.undo_text;
   let ur = e.undo_row;
   let uc = e.undo_col;
+  let us = e.undo_sel;
+  let ua = e.undo_ar;
+  let ub = e.undo_ac;
   push(ref ut, ed_join(e.lines));
   push(ref ur, e.row);
   push(ref uc, e.col);
+  push(ref us, ed_sel_flag(ref e));
+  push(ref ua, e.anchor_row);
+  push(ref ub, e.anchor_col);
   e.undo_text = ut;
   e.undo_row = ur;
   e.undo_col = uc;
+  e.undo_sel = us;
+  e.undo_ar = ua;
+  e.undo_ac = ub;
   let rows = e.redo_row;
   let cols = e.redo_col;
+  let sels = e.redo_sel;
+  let ars = e.redo_ar;
+  let acs = e.redo_ac;
   let n = len(texts) - 1;
   let next = texts[n];
   let nr = rows[n];
   let nc = cols[n];
+  let ns = sels[n];
+  let na = ars[n];
+  let nb = acs[n];
   texts = ed_drop_last_str(texts);
   rows = ed_drop_last_int(rows);
   cols = ed_drop_last_int(cols);
+  sels = ed_drop_last_int(sels);
+  ars = ed_drop_last_int(ars);
+  acs = ed_drop_last_int(acs);
   e.redo_text = texts;
   e.redo_row = rows;
   e.redo_col = cols;
+  e.redo_sel = sels;
+  e.redo_ar = ars;
+  e.redo_ac = acs;
   e.lines = ed_split(next);
   e.row = nr;
   e.col = nc;
-  e.scroll = 0;
+  e.anchor_row = na;
+  e.anchor_col = nb;
   e.sel_active = false;
+  if ns == 1 { e.sel_active = true; }
+  e.scroll = 0;
   e.dirty = true;
   e.message = "redo";
   editor_clamp(ref e);
 }
 
 // ---------- search and replace ----------
-fn ed_offset(ref e: Editor) -> int {
-  let lines = e.lines;
+fn ed_offset_at(lines: List[string], row: int, col: int) -> int {
   let out = 0;
   let i = 0;
-  while i < e.row && i < len(lines) {
+  while i < row && i < len(lines) {
     out = out + len(lines[i]) + 1;
     i = i + 1;
   }
-  return out + e.col;
+  return out + col;
+}
+
+fn ed_offset(ref e: Editor) -> int {
+  let lines = e.lines;
+  return ed_offset_at(lines, e.row, e.col);
 }
 
 fn ed_find_from(text: string, needle: string, from: int) -> int {
@@ -695,6 +802,28 @@ fn ed_find_from(text: string, needle: string, from: int) -> int {
     i = i + 1;
   }
   return -1;
+}
+
+fn ed_find_prev(text: string, needle: string, before: int) -> int {
+  let n = len(needle);
+  if n == 0 { return -1; }
+  let last = -1;
+  let i = 0;
+  while i + n <= len(text) {
+    let j = 0;
+    while j < n && byte_at(text, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == n && i + n <= before { last = i; }
+    i = i + 1;
+  }
+  if last >= 0 { return last; }
+  i = 0;
+  while i + n <= len(text) {
+    let j = 0;
+    while j < n && byte_at(text, i + j) == byte_at(needle, j) { j = j + 1; }
+    if j == n { last = i; }
+    i = i + 1;
+  }
+  return last;
 }
 
 struct EdPos {
@@ -718,17 +847,12 @@ fn ed_pos_at(ref lines: List[string], off: int) -> EdPos {
   return EdPos { row: last, col: len(lines[last]) };
 }
 
-fn ed_search_next(ref e: Editor, q: string) {
-  let lines = e.lines;
-  let text = ed_join(lines);
-  let cur = ed_offset(ref e);
-  let idx = ed_find_from(text, q, cur);
-  if idx < 0 && cur > 0 { idx = ed_find_from(text, q, 0); }
+fn ed_select_match(ref e: Editor, q: string, idx: int) -> bool {
   if idx < 0 {
     e.sel_active = false;
-    e.message = "not found: " + q;
-    return;
+    return false;
   }
+  let lines = e.lines;
   let sp = ed_pos_at(ref lines, idx);
   let ep = ed_pos_at(ref lines, idx + len(q));
   e.anchor_row = sp.row;
@@ -736,7 +860,71 @@ fn ed_search_next(ref e: Editor, q: string) {
   e.row = ep.row;
   e.col = ep.col;
   e.sel_active = true;
-  e.message = "match L" + str(sp.row + 1) + ",C" + str(sp.col + 1);
+  return true;
+}
+
+fn ed_search_run(ref e: Editor, q: string, start_off: int,
+                  backward: bool) -> bool {
+  let lines = e.lines;
+  let text = ed_join(lines);
+  let idx = 0 - 1;
+  if backward {
+    idx = ed_find_prev(text, q, start_off);
+  } else {
+    idx = ed_find_from(text, q, start_off);
+    if idx < 0 && start_off > 0 { idx = ed_find_from(text, q, 0); }
+  }
+  return ed_select_match(ref e, q, idx);
+}
+
+fn ed_search_origin_save(ref e: Editor) {
+  e.search_orig_row = e.row;
+  e.search_orig_col = e.col;
+  e.search_orig_sel = ed_sel_flag(ref e);
+  e.search_orig_ar = e.anchor_row;
+  e.search_orig_ac = e.anchor_col;
+}
+
+fn ed_search_origin_restore(ref e: Editor, restore_sel: bool) {
+  e.row = e.search_orig_row;
+  e.col = e.search_orig_col;
+  e.anchor_row = e.search_orig_ar;
+  e.anchor_col = e.search_orig_ac;
+  e.sel_active = false;
+  if restore_sel && e.search_orig_sel == 1 { e.sel_active = true; }
+  editor_clamp(ref e);
+}
+
+fn ed_search_preview(ref e: Editor) {
+  e.row = e.search_orig_row;
+  e.col = e.search_orig_col;
+  e.sel_active = false;
+  e.search_preview = false;
+  let q = e.prompt_text;
+  if len(q) == 0 { return; }
+  let lines = e.lines;
+  let origin = ed_offset_at(lines, e.search_orig_row, e.search_orig_col);
+  e.search_preview = ed_search_run(ref e, q, origin, e.search_backward);
+  if !e.search_preview {
+    e.row = e.search_orig_row;
+    e.col = e.search_orig_col;
+    e.sel_active = false;
+  }
+}
+
+fn ed_search_open(ref e: Editor) {
+  ed_search_origin_save(ref e);
+  e.search_backward = false;
+  e.search_preview = false;
+  e.prompt_kind = P_SEARCH;
+  e.prompt_text = e.search_last;
+  e.after_prompt = 0;
+  if len(e.prompt_text) > 0 { ed_search_preview(ref e); }
+}
+
+fn ed_search_cancel(ref e: Editor) {
+  ed_search_origin_restore(ref e, true);
+  e.search_preview = false;
 }
 
 fn ed_replace_all(ref e: Editor, q: string, repl: string) {
@@ -1132,7 +1320,9 @@ fn ed_prompt_line(ref e: Editor) -> string {
 
 fn ed_prompt_hint(ref e: Editor) -> string {
   if e.prompt_kind == P_SAVE_AS { return "Enter save  Esc cancel  Ctrl-U clear"; }
-  if e.prompt_kind == P_SEARCH { return "Enter search  Esc cancel  Ctrl-U clear"; }
+  if e.prompt_kind == P_SEARCH {
+    return "Ctrl-N next  Ctrl-P prev  Enter accept  Esc cancel  Ctrl-U clear";
+  }
   if e.prompt_kind == P_REPLACE_FIND || e.prompt_kind == P_REPLACE_WITH {
     return "Enter next  Esc cancel  Ctrl-U clear";
   }
@@ -1149,6 +1339,8 @@ fn ed_clear_prompt_state(ref e: Editor) {
   e.prompt_query = "";
   e.prompt_target = "";
   e.after_prompt = 0;
+  e.search_preview = false;
+  e.search_backward = false;
 }
 
 fn ed_do_save_as(ref e: Editor, target: string) -> int {
@@ -1273,14 +1465,22 @@ fn ed_prompt_submit(ref e: Editor) -> int {
   }
   if e.prompt_kind == P_SEARCH {
     let q = e.prompt_text;
+    let found = e.search_preview;
     e.prompt_kind = P_NONE;
     e.prompt_text = "";
+    e.search_preview = false;
     if len(q) == 0 {
+      ed_search_origin_restore(ref e, true);
       e.message = "search cancelled";
       return ED_NONE;
     }
     e.search_last = q;
-    ed_search_next(ref e, q);
+    if !found {
+      ed_search_origin_restore(ref e, false);
+      e.message = "not found: " + q;
+      return ED_NONE;
+    }
+    e.message = "match L" + str(e.anchor_row + 1) + ",C" + str(e.anchor_col + 1);
     return ED_NONE;
   }
   if e.prompt_kind == P_REPLACE_FIND {
@@ -1333,7 +1533,22 @@ fn ed_prompt_apply(ref e: Editor, ev: TuiEvent) -> int {
     let confirm = e.prompt_kind == P_CONFIRM_QUIT ||
                   e.prompt_kind == P_CONFIRM_OPEN ||
                   e.prompt_kind == P_CONFIRM_OVERWRITE;
-    if !confirm && ev.code == 21 { e.prompt_text = ""; }
+    if e.prompt_kind == P_SEARCH {
+      if ev.code == 16 {
+        e.search_backward = true;
+        ed_search_preview(ref e);
+        return ED_NONE;
+      }
+      if ev.code == 14 {
+        e.search_backward = false;
+        ed_search_preview(ref e);
+        return ED_NONE;
+      }
+    }
+    if !confirm && ev.code == 21 {
+      e.prompt_text = "";
+      if e.prompt_kind == P_SEARCH { ed_search_preview(ref e); }
+    }
     return ED_NONE;
   }
   if ev.kind == TUI_PASTE_START || ev.kind == TUI_PASTE_END ||
@@ -1342,6 +1557,7 @@ fn ed_prompt_apply(ref e: Editor, ev: TuiEvent) -> int {
   }
   if ev.kind == TUI_KEY {
     if ev.code == TUI_ESC {
+      if e.prompt_kind == P_SEARCH { ed_search_cancel(ref e); }
       ed_clear_prompt_state(ref e);
       e.pending_open = "";
       e.message = "cancelled";
@@ -1357,10 +1573,12 @@ fn ed_prompt_apply(ref e: Editor, ev: TuiEvent) -> int {
     if ev.code == TUI_ENTER { return ed_prompt_submit(ref e); }
     if ev.code == TUI_BACKSPACE {
       e.prompt_text = ed_drop_last_scalar(e.prompt_text);
+      if e.prompt_kind == P_SEARCH { ed_search_preview(ref e); }
       return ED_NONE;
     }
     if len(ev.text) > 0 && ev.code != TUI_TAB {
       e.prompt_text = e.prompt_text + ev.text;
+      if e.prompt_kind == P_SEARCH { ed_search_preview(ref e); }
     }
   }
   return ED_NONE;
@@ -1411,9 +1629,7 @@ pub fn editor_apply(ref e: Editor, ev: TuiEvent) -> int {
       return ED_NONE;
     }
     if ev.code == 23 {
-      e.prompt_kind = P_SEARCH;
-      e.prompt_text = e.search_last;
-      e.after_prompt = 0;
+      ed_search_open(ref e);
       return ED_NONE;
     }
     if ev.code == 18 {
@@ -1670,9 +1886,9 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
   }
   if e.side_show && len(e.side_root) > 0 {
     surface_write(ref surface, header.y, header.x,
-                  "nib 0.3  " + e.side_root, TS_BOLD);
+                  "nib 0.4  " + e.side_root, TS_BOLD);
   } else {
-    surface_write(ref surface, header.y, header.x, "nib 0.3", TS_BOLD);
+    surface_write(ref surface, header.y, header.x, "nib 0.4", TS_BOLD);
   }
   editor_update_scroll(ref e, body.h);
 
@@ -1777,12 +1993,12 @@ pub fn editor_render(ref e: Editor, ref surface: Surface) {
   if e.help {
     let help_lines = List[string]();
     push(ref help_lines, "Ctrl-S save   Ctrl-O save as   Ctrl-X quit  Ctrl-G help");
-    push(ref help_lines, "Ctrl-W search  Ctrl-R replace  Ctrl-Z undo  Ctrl-Y redo");
+    push(ref help_lines, "Ctrl-W live search  Ctrl-R replace  Ctrl-Z undo  Ctrl-Y redo");
     push(ref help_lines, "Ctrl-T sidebar  Esc focus  Arrows move  Home/End");
     push(ref help_lines, "Shift+Arrows select  Ctrl-C copy  Ctrl-V paste");
     push(ref help_lines, "Sidebar: Enter open  Right expand  Left collapse/up");
     push(ref help_lines, "Ctrl+Arrows word/line  Backspace Delete Enter");
-    push(ref help_lines, "Prompts: Enter confirm  Esc cancel  Ctrl-U clear");
+    push(ref help_lines, "Search: Ctrl-N next Ctrl-P prev  Enter accept Esc cancel");
     let width = cols - 4;
     if width > 62 { width = 62; }
     let height = body_full.h - 1;

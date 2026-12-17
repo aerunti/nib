@@ -1,7 +1,8 @@
 # nib — Product Requirements Document
 
-**Status:** v0.3.0 implemented (2026-12-17): M0, M1, M3 and the M2 fidelity +
-native PTY/ConPTY gates landed. Remaining M2/M5 gaps are listed per milestone.
+**Status:** v0.4.0 implemented (2026-12-17): M0, M1, M3 (live forward/reverse
+search, selection-restoring undo) and the M2 fidelity + native PTY/ConPTY
+gates landed. Remaining M2/M5 gaps are listed per milestone.
 **Name:** `nib` (product, binary, repository and package; renamed from
 `seed-editor` on 2026-12-17).  
 **One line:** a small, cross-platform terminal text editor for people who would
@@ -310,9 +311,11 @@ checks for macOS and Windows.
 ### M3 — Nano-table-stakes editing
 
 - [x] Undo/redo (`Ctrl-Z`/`Ctrl-Y`) with a bounded history (100 text
-      snapshots, one per edit event; cursor restored, not selection).
-- [x] Search prompt (`Ctrl-W`) with next-on-Enter, wrap and cancel; status
-      hint. Live incremental/reverse search remains future (see limits).
+      snapshots, one per edit event; cursor and selection restored).
+- [x] Live incremental search (`Ctrl-W`): typing previews matches, wraps,
+      `Ctrl-N`/`Ctrl-P` go next/previous, Enter accepts, Esc restores the
+      search origin cursor/selection; status hint and error message on a miss.
+      No regex, case folding or highlight-all.
 - [x] Replace-all prompt (`Ctrl-R`): find, then replacement; count reported;
       single-match/replace-next remains future.
 - [x] Save-as prompt (`Ctrl-O`) and unnamed-buffer path prompt reuse from M2.
@@ -330,10 +333,10 @@ checks for macOS and Windows.
       PowerShell test pending a Windows runner.
 - [x] Publish release artifacts and `SHA256SUMS` for Linux x86-64, macOS
       arm64/x86-64, Windows x86-64 (releases `v0.1.0`, `v0.2.0`, `v0.3.0`,
-      2026-12-17; assets named `nib-<target>`).
+      `v0.4.0`, 2026-12-17; assets named `nib-<target>`).
 - [x] README install docs: one-liners per platform, options and asset names;
       raw/release URLs point to `aerunti/nib`.
-- [x] Publish `v0.3.0` so the one-liners resolve; macOS assets are ad-hoc
+- [x] Publish `v0.4.0` so the one-liners resolve; macOS assets are ad-hoc
       signed by the installer before the atomic rename.
 - [x] PowerShell installer exercised on the native Windows host against the
       published release (download, SHA-256, install, `--version`).
@@ -359,7 +362,7 @@ checks for macOS and Windows.
 - **Unsaved-changes prompt** adds a modal input/focus state; it must not leak
   keys into the buffer and needs snapshot tests.
 - **Installer release assets:** the one-liners install from the latest release
-  tag (`v0.3.0`). New builds must publish all four target binaries and
+  tag (`v0.4.0`). New builds must publish all four target binaries and
   `SHA256SUMS`; macOS arm64 assets need the installer's ad-hoc signing step.
 - **Save fidelity:** LF/CRLF and trailing-newline state are preserved for
   ordinary LF/CRLF files; mixed line endings collapse to CRLF. Windows

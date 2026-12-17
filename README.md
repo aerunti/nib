@@ -35,7 +35,7 @@ directory (`--link-dir DIR` on Unix; `-LinkDir DIR` on Windows).
   same `NIB_*` environment variables; `irm ... | iex` runs with defaults, so
   download and run `tools/install.ps1` directly to pass flags.
 
-Release `v0.3.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
+Release `v0.4.0` publishes `nib-linux-x86_64`, `nib-macos-arm64`,
 `nib-macos-x86_64`, `nib-windows-x86_64.exe` and `SHA256SUMS`; the one-liners
 above install from the latest release. On macOS the installer applies an
 ad-hoc `codesign --force --sign -` to the staged binary (Apple Silicon refuses
@@ -83,9 +83,12 @@ Editing:
 - printable keys: insert text; Enter: split line; Backspace/Delete: delete
 - `Ctrl-S`: save (prompts for a path when the buffer is unnamed)
 - `Ctrl-O`: Save As (prompt prefilled with the current path)
-- `Ctrl-W`: search prompt; Enter searches the next match and wraps
+- `Ctrl-W`: live incremental search prompt (case-sensitive literal); typing
+  previews matches and selects the current one, wraps; `Ctrl-N` next,
+  `Ctrl-P` previous, Enter accepts, `Esc` restores the cursor/selection
 - `Ctrl-R`: replace-all prompt (find, then replacement)
-- `Ctrl-Z` / `Ctrl-Y`: undo / redo (bounded history, one step per edit event)
+- `Ctrl-Z` / `Ctrl-Y`: undo / redo (bounded history, one step per edit event;
+  cursor and selection are restored)
 - `Ctrl-X`: quit; a dirty buffer asks `(s)ave (d)iscard (c)ancel`
 - `Ctrl-G`: toggle help overlay; `Esc` closes the overlay
 
@@ -105,21 +108,23 @@ Sidebar explorer:
 
 Prompts and dialogs:
 
-- Enter confirms the prompt; `Esc` cancels; `Ctrl-U` clears the prompt text
+- Enter confirms the prompt; `Esc` cancels; `Ctrl-U` clears the prompt text;
+  in search, `Ctrl-N`/`Ctrl-P` switch forward/previous preview
 - `Ctrl-O` / Save As asks `y/n` before overwriting an existing different file
 - opening another file or quitting with unsaved changes asks
   `s save`, `d discard`, `c cancel`; saving an unnamed buffer continues into
   the Save As prompt and then completes the pending action
 
 The status bar shows the file name, `*` when dirty, cursor position and hints;
-the header shows `nib 0.3` and, when open, the sidebar root path.
+the header shows `nib 0.4` and, when open, the sidebar root path.
 
 ## Scope and limits
 
 - Line-oriented text buffer over `List[string]`. Search is a case-sensitive
-  literal prompt (not incremental/live, no regex or reverse search); replace
-  replaces all occurrences (no single-match confirmation). Undo/redo stores
-  text snapshots per edit event (bounded to 100), not grouped word edits.
+  literal live preview (wrap plus Ctrl-N/Ctrl-P; no regex or case folding);
+  replace replaces all occurrences (no single-match confirmation). Undo/redo
+  stores text snapshots per edit event (bounded to 100) and restores cursor
+  and selection, but does not group word edits.
 - Save preserves the file's line-ending style (LF or CRLF) and whether it
   ended with a trailing newline; empty new buffers default to LF + trailing
   newline. Files containing NUL bytes are refused as binary; open errors are
