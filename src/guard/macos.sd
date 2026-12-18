@@ -127,3 +127,7 @@ pub fn guard_prepare() {
     unsafe { _exit(code); }
   }
 }
+
+pub fn guard_crash() {
+  unsafe { let ignored = peek8(0); }
+}

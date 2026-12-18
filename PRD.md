@@ -285,7 +285,7 @@ checks for macOS and Windows.
       startup error for non-TTY stdio.
 - [x] Tests: tree model unit tests with temp fixtures, layout/snapshot tests
       for wide+narrow+scroll, Linux PTY smoke covering toggle/open/save/exit
-      (sidebar open/expand/open-file/hide added to `tests/pty_test.py`).
+      (sidebar open/expand/open-file/hide added to `tests/pty_test.sd`).
 - **Done when:** a user can launch `nib` in a directory, toggle the sidebar,
   expand folders, open a file, edit and save it with the same keys on Linux,
   and the tree model/snapshots pass without a PTY.
@@ -308,7 +308,7 @@ checks for macOS and Windows.
       refused before raw mode by the Windows pty backend (modes restored,
       `terminal required` error; no ANSI garbage).
 - [x] Linux PTY fatal-signal guard: signalfd mask extended to SIGSEGV/SIGBUS;
-      `tests/pty_test.py` exercises `--abort`/`--segv`/`--bus` and verifies
+      `tests/pty_test.sd` exercises `--abort`/`--segv`/`--bus` and verifies
       alt-screen/cursor restoration and clean exit.
 - [x] macOS fatal-fault guard (`src/guard/macos.sd`): supervisor parent stays
       session leader, worker runs TUI; parent forwards terminal signals via
@@ -317,9 +317,14 @@ checks for macOS and Windows.
       ok` including `--segv`/`--bus`).
 - [x] Windows fatal-crash guard (`src/guard/windows.sd`): supervisor parent
       captures console modes/handles, runs the TUI worker, waits and restores
-      modes + reset escapes after exit or native exception. Compiles for
-      Windows x86-64 (native re-run blocked this round: lab Windows host was
-      unreachable over SSH).
+      modes + reset escapes after exit or native exception. Verified natively
+      on Windows x86-64: `conpty_test.exe` → `conpty_test: ok` including the
+      new `--crash` access-violation case that checks alt-screen/cursor reset.
+- [x] Native PTY/ConPTY test scripts migrated from Python to pure Seed
+      (`tests/pty_test.sd`, `tests/conpty_test.sd`, `tests/conpty_probe.sd`,
+      with `tests/conpty_shim.c` for >6-argument Win32 calls); macOS arm64
+      `pty_test` (including `--segv`/`--bus`) and Windows `conpty_test`
+      (including `--crash`) pass natively.
 - **Done when:** the same sidebar/edit/save smoke passes natively on Linux,
   macOS and Windows, and dirty/open guards behave identically.
 

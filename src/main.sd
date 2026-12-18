@@ -50,6 +50,7 @@ fn main() {
   let argv = args();
   let do_abort = false;
   let crash_sig = 0;
+  let do_null_crash = false;
   let do_help = false;
   let do_version = false;
   let path = "";
@@ -59,6 +60,7 @@ fn main() {
     if a == "--abort" { do_abort = true; }
     else if a == "--segv" { crash_sig = 11; }
     else if a == "--bus" { crash_sig = 7; }
+    else if a == "--crash" { do_null_crash = true; }
     else if a == "--tui-worker" { }
     else if a == "--help" || a == "-h" { do_help = true; }
     else if a == "--version" { do_version = true; }
@@ -129,6 +131,7 @@ fn main() {
     }
     let ignored_crash = raised;
   }
+  if do_null_crash { guard_crash(); }
   let running = true;
   while running {
     match tui_refresh_size(ref s) {

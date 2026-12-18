@@ -1,0 +1,511 @@
+#!/usr/bin/env seed
+// conpty_test.sd — Windows ConPTY smoke for nib.
+//
+// Usage: conpty_test.sd <binary.exe>
+// Spawns the editor on a temporary file, types X/Ctrl-S/Ctrl-X through a real
+// pseudo console, checks the saved file, the screen and console restoration.
+// Build conpty_shim.dll next to the test executable first:
+//   gcc -shared -O2 -o build/conpty_shim.dll tests/conpty_shim.c
+
+import "std.os";
+import "../../../seed-libs/testkit/src/testkit.sd";
+import "../../../seed-libs/tui_test/src/tui_test.sd";
+import "../../../seed-libs/text/src/text.sd";
+import "../../../seed-libs/fs/src/fs.sd";
+
+extern fn CreatePipe(read_pipe: ptr u8, write_pipe: ptr u8, attrs: ptr u8,
+                     size: int) -> int from "kernel32.dll";
+extern fn InitializeProcThreadAttributeList(attrs: ptr u8, count: int,
+                                            flags: int, size: ptr u8) -> int
+  from "kernel32.dll";
+extern fn WriteFile(handle: int, data: ptr u8, count: int, written: ptr u8,
+                    overlapped: ptr u8) -> int from "kernel32.dll";
+extern fn ReadFile(handle: int, data: ptr u8, count: int, read: ptr u8,
+                   overlapped: ptr u8) -> int from "kernel32.dll";
+extern fn PeekNamedPipe(handle: int, buffer: ptr u8, size: int, read: ptr u8,
+                        available: ptr u8, left: ptr u8) -> int
+  from "kernel32.dll";
+extern fn WaitForSingleObject(handle: int, timeout_ms: int) -> int
+  from "kernel32.dll";
+extern fn GetExitCodeProcess(handle: int, code: ptr u8) -> int
+  from "kernel32.dll";
+extern fn CloseHandle(handle: int) -> int from "kernel32.dll";
+extern fn GetLastError() -> int from "kernel32.dll";
+extern fn SetHandleInformation(handle: int, mask: int, flags: int) -> int
+  from "kernel32.dll";
+extern fn nib_conpty_create(cols: int, rows: int, in_handle: int,
+                            out_handle: int, pseudo_out: ptr u8) -> int
+  from "conpty_shim.dll";
+extern fn nib_conpty_pseudo_attr(attrs: ptr u8, pseudo: int) -> int
+  from "conpty_shim.dll";
+extern fn nib_conpty_spawn(cmd: ptr u8, startup: ptr u8, pi: ptr u8,
+                           inherit: int) -> int from "conpty_shim.dll";
+
+const WAIT_OBJECT_0 = 0;
+const STARTF_USESTDHANDLES = 256;
+const STARTUPINFOEX_BYTES = 112;
+const PROCESS_INFORMATION_BYTES = 24;
+const SECURITY_ATTRIBUTES_BYTES = 24;
+
+struct ConPty {
+  in_read: int;
+  in_write: int;
+  out_read: int;
+  out_write: int;
+  pseudo: int;
+  process: int;
+  thread: int;
+}
+
+fn null_ptr() -> ptr u8 {
+  unsafe {
+    let z: u8 = 0;
+    let p: ptr u8 = &z;
+    p = 0;
+    return p;
+  }
+}
+
+fn cstr(s: string) -> bytes {
+  let b = buffer(len(s) + 1);
+  let i = 0;
+  while i < len(s) {
+    b[i] = byte_at(s, i);
+    i = i + 1;
+  }
+  b[len(s)] = 0;
+  return b;
+}
+
+fn put_u32(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+  b[off + 2] = u8((v >> 16) & 255);
+  b[off + 3] = u8((v >> 24) & 255);
+}
+
+fn put_u64(ref b: bytes, off: int, v: int) {
+  let i = 0;
+  while i < 8 {
+    b[off + i] = u8((v >> (i * 8)) & 255);
+    i = i + 1;
+  }
+}
+
+fn get_u32(b: bytes, off: int) -> int {
+  return int(b[off]) + int(b[off + 1]) * 256 +
+         int(b[off + 2]) * 65536 + int(b[off + 3]) * 16777216;
+}
+
+fn get_u64(b: bytes, off: int) -> int {
+  let v = 0;
+  let i = 7;
+  while i >= 0 {
+    v = v * 256 + int(b[off + i]);
+    i = i - 1;
+  }
+  return v;
+}
+
+fn win_abs_path(p: string) -> string {
+  if len(p) == 0 { return p; }
+  if byte_at(p, 0) == 47 || byte_at(p, 0) == 92 { return p; }
+  if len(p) >= 2 && byte_at(p, 1) == 58 { return p; }
+  return fs_join(cwd(), p);
+}
+
+fn win_spawn(command_line: string, rows: int, cols: int,
+             inherit_handles: bool) -> ConPty {
+  let in_read_buf = buffer(8);
+  let in_write_buf = buffer(8);
+  let out_read_buf = buffer(8);
+  let out_write_buf = buffer(8);
+  let sa = buffer(SECURITY_ATTRIBUTES_BYTES);
+  put_u32(ref sa, 0, SECURITY_ATTRIBUTES_BYTES);
+  put_u64(ref sa, 8, 0);
+  if inherit_handles { put_u32(ref sa, 16, 1); }
+  let ok = 0;
+  unsafe {
+    let sa_ptr: ptr u8 = null_ptr();
+    if inherit_handles { sa_ptr = bytes_ptr(sa); }
+    ok = CreatePipe(bytes_ptr(in_read_buf), bytes_ptr(in_write_buf),
+                    sa_ptr, 0);
+    if ok == 0 { die("input pipe failed: " + str(GetLastError())); }
+    ok = CreatePipe(bytes_ptr(out_read_buf), bytes_ptr(out_write_buf),
+                    sa_ptr, 0);
+    if ok == 0 { die("output pipe failed: " + str(GetLastError())); }
+  }
+  let in_read = get_u64(in_read_buf, 0);
+  let in_write = get_u64(in_write_buf, 0);
+  let out_read = get_u64(out_read_buf, 0);
+  let out_write = get_u64(out_write_buf, 0);
+  if inherit_handles {
+    unsafe {
+      let h1 = SetHandleInformation(in_read, 1, 1);
+      let h2 = SetHandleInformation(in_write, 1, 1);
+      let h3 = SetHandleInformation(out_read, 1, 1);
+      let h4 = SetHandleInformation(out_write, 1, 1);
+    }
+  }
+
+  let pseudo_buf = buffer(8);
+  let hr = 0;
+  unsafe {
+    hr = nib_conpty_create(cols, rows, in_read, out_write,
+                           bytes_ptr(pseudo_buf));
+  }
+  if (hr & 2147483648) != 0 {
+    die("CreatePseudoConsole failed: HRESULT=" + str(hr));
+  }
+  let pseudo = get_u64(pseudo_buf, 0);
+
+  let attr_size = buffer(8);
+  unsafe {
+    let ignored = InitializeProcThreadAttributeList(null_ptr(), 1, 0,
+                                                    bytes_ptr(attr_size));
+  }
+  let size = get_u64(attr_size, 0);
+  let attrs = buffer(size);
+  let attr_ok = 0;
+  unsafe {
+    attr_ok = InitializeProcThreadAttributeList(bytes_ptr(attrs), 1, 0,
+                                                bytes_ptr(attr_size));
+  }
+  if attr_ok == 0 { die("InitializeProcThreadAttributeList failed"); }
+  let attr_err = 0;
+  unsafe { attr_err = nib_conpty_pseudo_attr(bytes_ptr(attrs), pseudo); }
+  if attr_err != 0 {
+    die("UpdateProcThreadAttribute failed: " + str(attr_err));
+  }
+
+  let startup = buffer(STARTUPINFOEX_BYTES);
+  let zi = 0;
+  while zi < STARTUPINFOEX_BYTES { startup[zi] = 0; zi = zi + 1; }
+  put_u32(ref startup, 0, STARTUPINFOEX_BYTES);
+  if inherit_handles {
+    put_u32(ref startup, 60, STARTF_USESTDHANDLES);
+    put_u64(ref startup, 80, in_read);
+    put_u64(ref startup, 88, out_write);
+    put_u64(ref startup, 96, out_write);
+  }
+  let attrs_addr = 0;
+  unsafe { attrs_addr = bytes_ptr(attrs); }
+  put_u64(ref startup, 104, attrs_addr);
+  let pi = buffer(PROCESS_INFORMATION_BYTES);
+  zi = 0;
+  while zi < PROCESS_INFORMATION_BYTES { pi[zi] = 0; zi = zi + 1; }
+  let cmd = cstr(command_line);
+  let inherit_int = 0;
+  if inherit_handles { inherit_int = 1; }
+  let spawn_err = 0;
+  unsafe {
+    spawn_err = nib_conpty_spawn(bytes_ptr(cmd), bytes_ptr(startup),
+                                 bytes_ptr(pi), inherit_int);
+  }
+  if spawn_err != 0 {
+    die("CreateProcessW failed: " + str(spawn_err));
+  }
+  return ConPty {
+    in_read: in_read,
+    in_write: in_write,
+    out_read: out_read,
+    out_write: out_write,
+    pseudo: pseudo,
+    process: get_u64(pi, 0),
+    thread: get_u64(pi, 8)
+  };
+}
+
+fn conpty_cleanup(ref cp: ConPty) {
+  unsafe {
+    let ignored = CloseHandle(cp.pseudo);
+    ignored = CloseHandle(cp.thread);
+    ignored = CloseHandle(cp.process);
+    ignored = CloseHandle(cp.in_read);
+    ignored = CloseHandle(cp.in_write);
+    ignored = CloseHandle(cp.out_read);
+    ignored = CloseHandle(cp.out_write);
+  }
+}
+
+fn write_pipe(handle: int, text: string) {
+  let data = bytes(text);
+  let written = buffer(8);
+  let ok = 0;
+  let err = 0;
+  unsafe {
+    ok = WriteFile(handle, bytes_ptr(data), len(data), bytes_ptr(written),
+                   null_ptr());
+    if ok == 0 { err = GetLastError(); }
+  }
+  if ok == 0 {
+    die("WriteFile failed: " + str(err));
+  }
+}
+
+fn drain_pipe(handle: int, ref out: Buf, ms: int) {
+  let deadline = clock_monotonic_ms() + ms;
+  while clock_monotonic_ms() < deadline {
+    let avail = buffer(4);
+    let ok = 0;
+    unsafe {
+      ok = PeekNamedPipe(handle, null_ptr(), 0, null_ptr(),
+                         bytes_ptr(avail), null_ptr());
+    }
+    let available = get_u32(avail, 0);
+    if ok == 0 || available == 0 {
+      sleep_ms(50);
+      continue;
+    }
+    let chunk = buffer(available);
+    let read = buffer(4);
+    let ok2 = 0;
+    unsafe {
+      ok2 = ReadFile(handle, bytes_ptr(chunk), available,
+                     bytes_ptr(read), null_ptr());
+    }
+    let got = get_u32(read, 0);
+    if ok2 == 0 || got == 0 { return; }
+    let k = 0;
+    while k < got {
+      append_u8(ref out, chunk[k]);
+      k = k + 1;
+    }
+  }
+}
+
+fn wait_process(process: int) -> int {
+  let wait = 0;
+  unsafe { wait = WaitForSingleObject(process, 5000); }
+  if wait != WAIT_OBJECT_0 { die("editor did not exit"); }
+  let code = buffer(4);
+  let ok = 0;
+  unsafe { ok = GetExitCodeProcess(process, bytes_ptr(code)); }
+  if ok == 0 { die("exit code failed"); }
+  return get_u32(code, 0);
+}
+
+fn esc() -> string {
+  return str(rune(27));
+}
+
+fn ctrl(code: int) -> string {
+  return str(rune(code));
+}
+
+fn trim_right(s: string) -> string {
+  let end = len(s);
+  while end > 0 {
+    let c = byte_at(s, end - 1);
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      end = end - 1;
+    } else {
+      break;
+    }
+  }
+  return s[0..end];
+}
+
+fn screen_lines(out: bytes, rows: int, cols: int) -> List[string] {
+  let term = test_terminal(rows, cols);
+  let consumed = test_apply(ref term, out);
+  let raw = text_lines(test_snapshot(ref term));
+  let lines = List[string]();
+  let i = 0;
+  while i < len(raw) {
+    push(ref lines, trim_right(raw[i]));
+    i = i + 1;
+  }
+  while len(lines) < rows {
+    push(ref lines, "");
+  }
+  return lines;
+}
+
+fn lines_has(lines: List[string], needle: string) -> bool {
+  let i = 0;
+  while i < len(lines) {
+    if text_contains(lines[i], needle) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn check_failed(ref ok: bool, condition: bool, message: string) {
+  if !condition {
+    print("FAIL: " + message);
+    ok = false;
+  }
+}
+
+// Approximates re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", out) from conpty_test.py.
+fn strip_ansi(text: string) -> string {
+  let out = Buf();
+  let i = 0;
+  while i < len(text) {
+    if byte_at(text, i) == 27 && i + 1 < len(text) &&
+       byte_at(text, i + 1) == 91 {
+      let j = i + 2;
+      while j < len(text) {
+        let c = byte_at(text, j);
+        if (c >= 48 && c <= 57) || c == 59 || c == 63 {
+          j = j + 1;
+        } else {
+          break;
+        }
+      }
+      if j < len(text) {
+        let last = byte_at(text, j);
+        if (last >= 65 && last <= 90) || (last >= 97 && last <= 122) {
+          i = j + 1;
+          continue;
+        }
+      }
+    }
+    append_u8(ref out, byte_at(text, i));
+    i = i + 1;
+  }
+  return str(bytes(out));
+}
+
+fn send_key(cp: ConPty, ref out: Buf, text: string) {
+  write_pipe(cp.in_write, text);
+  drain_pipe(cp.out_read, ref out, 400);
+}
+
+fn main() {
+  let argv = args();
+  if len(argv) < 1 {
+    die("usage: conpty_test.sd <binary.exe>");
+  }
+  let binary = win_abs_path(argv[0]);
+  let root = tk_temp_dir("nib-win-");
+  let path = fs_join(root, "data.txt");
+  tk_write(path, "hello\n");
+  let command = "\"" + binary + "\" \"" + path + "\"";
+  let cp = win_spawn(command, 12, 60, true);
+  let out = Buf();
+  drain_pipe(cp.out_read, ref out, 1000);
+  write_pipe(cp.in_write, "X");
+  drain_pipe(cp.out_read, ref out, 500);
+  write_pipe(cp.in_write, ctrl(19));
+  drain_pipe(cp.out_read, ref out, 500);
+  write_pipe(cp.in_write, ctrl(24));
+  drain_pipe(cp.out_read, ref out, 1000);
+  let code = wait_process(cp.process);
+  drain_pipe(cp.out_read, ref out, 300);
+  let raw = bytes(out);
+  let out_text = str(raw);
+  let plain = strip_ansi(out_text);
+  let screen = screen_lines(raw, 12, 60);
+  let saved = read_file(path);
+  let ok = true;
+  check_failed(ref ok, text_contains(plain, "nib"),
+               "header missing: " + plain);
+  check_failed(ref ok, text_contains(screen[1], "Xhello"),
+               "typed text missing: " + screen[1]);
+  check_failed(ref ok, saved == "Xhello\n",
+               "saved file mismatch: " + saved);
+  check_failed(ref ok,
+               text_contains(out_text, esc() + "[?1049h") &&
+               text_contains(out_text, esc() + "[?1049l"),
+               "alternate screen was not restored");
+  check_failed(ref ok,
+               text_contains(out_text, esc() + "[?25l") &&
+               text_contains(out_text, esc() + "[?25h"),
+               "cursor was not restored");
+  check_failed(ref ok, code == 0,
+               "clean exit expected, got " + str(code));
+  conpty_cleanup(ref cp);
+  tk_rm_rf(root);
+  if !sidebar_case(binary) { ok = false; }
+  if !crash_case(binary) { ok = false; }
+  if ok {
+    print("conpty_test: ok");
+    exit(0);
+  }
+  print("conpty_test: FAILED");
+  exit(1);
+}
+
+fn sidebar_case(binary: string) -> bool {
+  // ConPTY sidebar smoke: Ctrl-T, expand, open nested file, hide, quit.
+  let root = tk_temp_dir("nib-win-tree-");
+  let ignored_sub = fs_mkdir(fs_join(root, "sub"));
+  tk_write(fs_join(root, "a.txt"), "A");
+  tk_write(fs_join(root, "b.txt"), "B");
+  tk_write(fs_join(root, "sub/c.txt"), "C");
+  let path = fs_join(root, "a.txt");
+  let command = "\"" + binary + "\" \"" + path + "\"";
+  let cp = win_spawn(command, 12, 60, true);
+  let out = Buf();
+  drain_pipe(cp.out_read, ref out, 1000);
+  let ok = true;
+
+  send_key(cp, ref out, ctrl(20));
+  let screen = screen_lines(bytes(out), 12, 60);
+  check_failed(ref ok, lines_has(screen, "Explorer"),
+               "sidebar status missing");
+  check_failed(ref ok, lines_has(screen, "> sub"), "sidebar tree missing");
+  send_key(cp, ref out, esc() + "[A");
+  send_key(cp, ref out, esc() + "[C");
+  screen = screen_lines(bytes(out), 12, 60);
+  check_failed(ref ok, lines_has(screen, "v sub"),
+               "expanded folder missing");
+  send_key(cp, ref out, esc() + "[B");
+  screen = screen_lines(bytes(out), 12, 60);
+  check_failed(ref ok, lines_has(screen, "c.txt"), "nested file missing");
+  send_key(cp, ref out, ctrl(13));
+  screen = screen_lines(bytes(out), 12, 60);
+  check_failed(ref ok, lines_has(screen, "1 C"),
+               "opened file not rendered: " + screen[1]);
+  send_key(cp, ref out, ctrl(20));
+  screen = screen_lines(bytes(out), 12, 60);
+  check_failed(ref ok, screen[1] == "1 C",
+               "editor not full width: " + screen[1]);
+  write_pipe(cp.in_write, ctrl(24));
+  let wait = 0;
+  unsafe { wait = WaitForSingleObject(cp.process, 5000); }
+  check_failed(ref ok, wait == WAIT_OBJECT_0, "sidebar run did not exit");
+  let code_buf = buffer(4);
+  unsafe {
+    let ignored = GetExitCodeProcess(cp.process, bytes_ptr(code_buf));
+  }
+  let code = get_u32(code_buf, 0);
+  drain_pipe(cp.out_read, ref out, 400);
+  check_failed(ref ok, code == 0, "sidebar exit code " + str(code));
+  check_failed(ref ok,
+               text_contains(str(bytes(out)), esc() + "[?1049l"),
+               "sidebar run did not restore terminal");
+  conpty_cleanup(ref cp);
+  tk_rm_rf(root);
+  return ok;
+}
+
+fn crash_case(binary: string) -> bool {
+  // Native crash: supervisor parent must restore alt-screen/cursor even though
+  // the worker dies with an access violation.
+  let root = tk_temp_dir("nib-win-crash-");
+  let path = fs_join(root, "crash.txt");
+  tk_write(path, "hello\n");
+  let command = "\"" + binary + "\" --crash \"" + path + "\"";
+  let cp = win_spawn(command, 12, 60, true);
+  let out = Buf();
+  drain_pipe(cp.out_read, ref out, 1200);
+  let wait = 0;
+  unsafe { wait = WaitForSingleObject(cp.process, 5000); }
+  let ok = true;
+  check_failed(ref ok, wait == WAIT_OBJECT_0, "crash worker did not exit");
+  drain_pipe(cp.out_read, ref out, 500);
+  let raw = bytes(out);
+  let out_text = str(raw);
+  check_failed(ref ok, text_contains(out_text, esc() + "[?1049h"),
+               "crash run did not enter alt screen");
+  check_failed(ref ok, text_contains(out_text, esc() + "[?1049l"),
+               "crash run did not restore alt screen");
+  check_failed(ref ok, text_contains(out_text, esc() + "[?25h"),
+               "crash run did not restore cursor");
+  conpty_cleanup(ref cp);
+  tk_rm_rf(root);
+  return ok;
+}

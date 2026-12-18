@@ -52,7 +52,19 @@ $SEEDC src/main.sd build/nib && chmod +x build/nib
 $SEEDC tests/editor_test.sd build/editor_test && chmod +x build/editor_test
 ./build/editor_test                         # prints ok
 
-python3 tests/pty_test.py build/nib # Linux/macOS PTY smoke
+$SEEDC tests/pty_test.sd build/pty_test && chmod +x build/pty_test
+./build/pty_test build/nib                        # Linux/macOS PTY smoke
+```
+
+On Windows, build the small ConPTY shim (`tests/conpty_shim.c`) then the
+ConPTY smoke and probe:
+
+```sh
+gcc -shared -O2 -o build/conpty_shim.dll tests/conpty_shim.c
+$SEEDC tests/conpty_test.sd build/conpty_test.exe windows
+$SEEDC tests/conpty_probe.sd build/conpty_probe.exe windows
+./build/conpty_test.exe build/nib-windows-x86_64.exe
+./build/conpty_probe.exe build/nib-windows-x86_64.exe
 ```
 
 Cross-compile checks (no run on this host):
@@ -175,10 +187,15 @@ the header shows `nib 0.6` and, when open, the sidebar root path.
   `terminal required`), so ANSI bytes are not written into non-VT consoles.
 - Copy/delete failures are reported by status message; partial copies are not
   rolled back.
-- `tests/pty_test.py` (Linux/macOS) and `tests/conpty_test.py` (Windows) cover
-  editing, save, restore, signals where available, and the sidebar
-  open/expand/open-file/hide flow; `tests/editor_test.sd` covers CRLF/trailing
-  newline fidelity, binary detection, prompts, search/replace, sidebar model,
-  file operations, copy/cut/paste, root picker, config/state, mouse, syntax
-  frame and undo/redo; `tests/install_test.sd` covers the pure-Seed installer
-  offline.
+- `tests/pty_test.sd` (Linux/macOS) and `tests/conpty_test.sd` (Windows,
+  using the `tests/conpty_shim.c` bridge for Win32 calls beyond Seed's
+  six-argument FFI limit) cover editing, save, restore, signals/fatal faults
+  (`--abort`/`--segv`/`--bus` and Windows `--crash`), and the sidebar
+  open/expand/open-file/hide flow; `tests/conpty_probe.sd` covers the raw
+  ConPTY launch; `tests/editor_test.sd` covers CRLF/trailing newline fidelity,
+  binary detection, prompts, search/replace, sidebar model, file operations,
+  copy/cut/paste, root picker, config/state, mouse, syntax frame and undo/redo;
+  `tests/install_test.sd` covers the pure-Seed installer offline.
+- Native validation (2026-12-18): Linux local PTY, Mac mini arm64
+  `pty_test` (including `--segv`/`--bus`), Windows x86-64 `conpty_test`
+  (including `--crash`) and pure-Seed installer execution pass.

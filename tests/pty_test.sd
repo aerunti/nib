@@ -1,0 +1,565 @@
+#!/usr/bin/env seed
+// pty_test.sd — PTY smoke for nib: real raw mode, input, save, restore.
+//
+// Usage: pty_test.sd <binary>
+// The editor is opened on a temporary file containing "hello\n". The probe
+// types X, Ctrl-S and Ctrl-X, checks the saved file, replays the ANSI frames
+// into a small virtual screen and checks the terminal was restored.
+// Linux/macOS PTY only; Windows needs the ConPTY gate.
+
+import "std.os";
+import "../../../seed-libs/testkit/src/testkit.sd";
+import "../../../seed-libs/tui_test/src/tui_test.sd";
+import "../../../seed-libs/text/src/text.sd";
+import "../../../seed-libs/fs/src/fs.sd";
+
+extern fn forkpty(amaster: ptr u8, name: ptr u8, termp: ptr u8,
+                  winp: ptr u8) -> int from "libc.so.6";
+extern fn poll(fds: ptr u8, nfds: int, timeout_ms: int) -> int
+  from "libc.so.6";
+extern fn close(fd: int) -> int from "libc.so.6";
+
+const POLLIN = 1;
+const WNOHANG = 1;
+const SIGKILL = 9;
+const SIGTERM = 15;
+const EINTR = 4;
+
+struct PtyProc {
+  pid: int;
+  fd: int;
+}
+
+fn pty_cstr(s: string) -> bytes {
+  let b = buffer(len(s) + 1);
+  let i = 0;
+  while i < len(s) {
+    b[i] = byte_at(s, i);
+    i = i + 1;
+  }
+  b[len(s)] = 0;
+  return b;
+}
+
+fn pty_put_u16(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+}
+
+fn pty_put_u32(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+  b[off + 2] = u8((v >> 16) & 255);
+  b[off + 3] = u8((v >> 24) & 255);
+}
+
+fn pty_get_u32(b: bytes, off: int) -> int {
+  return int(b[off]) + int(b[off + 1]) * 256 +
+         int(b[off + 2]) * 65536 + int(b[off + 3]) * 16777216;
+}
+
+fn esc() -> string {
+  return str(rune(27));
+}
+
+fn ctrl(code: int) -> string {
+  return str(rune(code));
+}
+
+fn pty_abs_path(p: string) -> string {
+  if len(p) == 0 { return p; }
+  if byte_at(p, 0) == 47 { return p; }
+  return fs_join(cwd(), p);
+}
+
+// Executes argv in the already-forked child; never returns on success.
+fn pty_exec(exec_path: string, ref args: List[string]) {
+  let exe = pty_cstr(exec_path);
+  let total = 0;
+  let i = 0;
+  while i < len(args) {
+    let s = get(ref args, i);
+    total = total + len(s) + 1;
+    i = i + 1;
+  }
+  let data = buffer(total);
+  let offs = List[int]();
+  let pos = 0;
+  i = 0;
+  while i < len(args) {
+    let s = get(ref args, i);
+    push(ref offs, pos);
+    let j = 0;
+    while j < len(s) {
+      data[pos] = byte_at(s, j);
+      pos = pos + 1;
+      j = j + 1;
+    }
+    data[pos] = 0;
+    pos = pos + 1;
+    i = i + 1;
+  }
+  let table = buffer((len(args) + 1) * 8);
+  i = 0;
+  unsafe {
+    while i < len(args) {
+      poke64(bytes_ptr(table) + i * 8,
+             bytes_ptr(data) + get(ref offs, i));
+      i = i + 1;
+    }
+    poke64(bytes_ptr(table) + len(args) * 8, 0);
+    let ignored = psys_execv(bytes_ptr(exe), bytes_ptr(table));
+  }
+  psys_exit(127);
+}
+
+fn pty_spawn(exec_path: string, ref args: List[string], rows: int,
+             cols: int) -> PtyProc {
+  let win = buffer(8);
+  pty_put_u16(ref win, 0, rows);
+  pty_put_u16(ref win, 2, cols);
+  let master = buffer(4);
+  let pid = 0;
+  unsafe {
+    let z: u8 = 0;
+    let nullp: ptr u8 = &z;
+    nullp = 0;
+    pid = forkpty(bytes_ptr(master), nullp, nullp, bytes_ptr(win));
+  }
+  if pid < 0 { die("pty_test: forkpty failed"); }
+  if pid == 0 {
+    pty_exec(exec_path, ref args);
+  }
+  return PtyProc { pid: pid, fd: pty_get_u32(master, 0) };
+}
+
+fn pty_drain(p: PtyProc, ref out: Buf, ms: int) {
+  let deadline = clock_monotonic_ms() + ms;
+  let fds = buffer(8);
+  pty_put_u32(ref fds, 0, p.fd);
+  fds[4] = 1;
+  while clock_monotonic_ms() < deadline {
+    let remain = deadline - clock_monotonic_ms();
+    let timeout = remain;
+    if timeout > 100 { timeout = 100; }
+    if timeout < 0 { timeout = 0; }
+    let rc = 0;
+    unsafe { rc = poll(bytes_ptr(fds), 1, timeout); }
+    if rc < 0 {
+      if rc == 0 - EINTR { continue; }
+      return;
+    }
+    if rc == 0 { continue; }
+    let buf = buffer(4096);
+    let n = 0;
+    unsafe { n = syscall(0, p.fd, bytes_ptr(buf), 4096, 0, 0, 0); }
+    if n == 0 - EINTR { continue; }
+    if n <= 0 { return; }
+    let k = 0;
+    while k < n {
+      append_u8(ref out, buf[k]);
+      k = k + 1;
+    }
+  }
+}
+
+fn pty_send(p: PtyProc, text: string) {
+  let data = bytes(text);
+  let total = len(data);
+  let done = 0;
+  while done < total {
+    let rc = 0;
+    unsafe {
+      rc = syscall(1, p.fd, bytes_ptr(data) + done, total - done, 0, 0, 0);
+    }
+    if rc == 0 - EINTR { continue; }
+    if rc <= 0 { die("pty_test: write failed: " + str(rc)); }
+    done = done + rc;
+  }
+}
+
+fn pty_close(p: PtyProc) {
+  unsafe { let ignored = close(p.fd); }
+}
+
+fn wait_status(st: bytes) -> int {
+  return int(st[0]) + int(st[1]) * 256;
+}
+
+fn wifexited(status: int) -> bool {
+  return (status & 127) == 0;
+}
+
+fn wexitstatus(status: int) -> int {
+  return (status >> 8) & 255;
+}
+
+fn wifsignaled(status: int) -> bool {
+  let low = status & 127;
+  return low != 0 && low != 127;
+}
+
+fn wtermsig(status: int) -> int {
+  return status & 127;
+}
+
+fn pty_wait(p: PtyProc) -> int {
+  let st = buffer(4);
+  let rc = 0;
+  unsafe { rc = psys_waitpid(p.pid, bytes_ptr(st), 0); }
+  if rc < 0 { return 0; }
+  return wait_status(st);
+}
+
+fn pty_try_wait(p: PtyProc, ref done: bool) -> int {
+  let st = buffer(4);
+  let rc = 0;
+  unsafe { rc = psys_waitpid(p.pid, bytes_ptr(st), WNOHANG); }
+  if rc == p.pid {
+    done = true;
+    return wait_status(st);
+  }
+  return 0;
+}
+
+fn pty_wait_loop(p: PtyProc, tries: int) -> int {
+  let done = false;
+  let status = 0;
+  let i = 0;
+  while i < tries && !done {
+    status = pty_try_wait(p, ref done);
+    if !done { sleep_ms(100); }
+    i = i + 1;
+  }
+  if !done {
+    psys_kill(p.pid, SIGKILL);
+    status = pty_wait(p);
+  }
+  return status;
+}
+
+fn trim_right(s: string) -> string {
+  let end = len(s);
+  while end > 0 {
+    let c = byte_at(s, end - 1);
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      end = end - 1;
+    } else {
+      break;
+    }
+  }
+  return s[0..end];
+}
+
+fn screen_lines(out: bytes, rows: int, cols: int) -> List[string] {
+  let term = test_terminal(rows, cols);
+  let consumed = test_apply(ref term, out);
+  let raw = text_lines(test_snapshot(ref term));
+  let lines = List[string]();
+  let i = 0;
+  while i < len(raw) {
+    push(ref lines, trim_right(raw[i]));
+    i = i + 1;
+  }
+  while len(lines) < rows {
+    push(ref lines, "");
+  }
+  return lines;
+}
+
+fn lines_has(lines: List[string], needle: string) -> bool {
+  let i = 0;
+  while i < len(lines) {
+    if text_contains(lines[i], needle) { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+fn check_failed(ref ok: bool, condition: bool, message: string) {
+  if !condition {
+    print("FAIL: " + message);
+    ok = false;
+  }
+}
+
+fn main() {
+  let argv = args();
+  if len(argv) < 1 {
+    die("usage: pty_test.sd <binary>");
+  }
+  let binary = pty_abs_path(argv[0]);
+  let root = tk_temp_dir("nib-");
+  let path = root + "/data.txt";
+  tk_write(path, "hello\n");
+
+  let rows = 12;
+  let cols = 60;
+  let spawn_args = List[string]();
+  push(ref spawn_args, binary);
+  push(ref spawn_args, path);
+  let p = pty_spawn(binary, ref spawn_args, rows, cols);
+  let out = Buf();
+
+  pty_drain(p, ref out, 1000);
+  pty_send(p, "X");
+  pty_drain(p, ref out, 500);
+  pty_send(p, ctrl(19));
+  pty_drain(p, ref out, 500);
+  pty_send(p, ctrl(24));
+  pty_drain(p, ref out, 1000);
+  let status = pty_wait(p);
+  pty_close(p);
+
+  let out_text = str(bytes(out));
+  let screen = screen_lines(bytes(out), rows, cols);
+  let saved = read_file(path);
+  let ok = true;
+
+  check_failed(ref ok, text_contains(screen[0], "nib"),
+               "header was not rendered");
+  check_failed(ref ok, text_contains(screen[1], "Xhello"),
+               "typed text missing from row 1: " + screen[1]);
+  check_failed(ref ok, saved == "Xhello\n",
+               "saved file mismatch: " + saved);
+  check_failed(ref ok, text_contains(out_text, esc() + "[?1049h"),
+               "alternate screen was not entered");
+  check_failed(ref ok, text_contains(out_text, esc() + "[?1049l"),
+               "alternate screen was not left");
+  check_failed(ref ok,
+               text_contains(out_text, esc() + "[?25l") &&
+               text_contains(out_text, esc() + "[?25h"),
+               "cursor not hidden/restored");
+  check_failed(ref ok, !wifsignaled(status),
+               "editor was killed by a signal");
+
+  tk_rm_rf(root);
+  if !sigterm_case(binary) { ok = false; }
+  if !abort_case(binary, "--abort", true) { ok = false; }
+  // Synchronous fault guard: Linux signalfd, macOS supervisor parent.
+  if !abort_case(binary, "--segv", true) { ok = false; }
+  if !abort_case(binary, "--bus", true) { ok = false; }
+  if !feature_case(binary) { ok = false; }
+  if !sidebar_case(binary) { ok = false; }
+  if ok {
+    print("pty_test: ok");
+    exit(0);
+  }
+  print("pty_test: FAILED");
+  exit(1);
+}
+
+fn feature_case(binary: string) -> bool {
+  // Exercise everyday editing keys through a real PTY and check the screen.
+  let root = tk_temp_dir("nib-feat-");
+  let path = root + "/data.txt";
+  tk_write(path, "abcdef\nsecond\n");
+  let rows = 12;
+  let cols = 60;
+  let spawn_args = List[string]();
+  push(ref spawn_args, binary);
+  push(ref spawn_args, path);
+  let p = pty_spawn(binary, ref spawn_args, rows, cols);
+  let out = Buf();
+
+  pty_drain(p, ref out, 500);
+  let ok = true;
+
+  pty_drain(p, ref out, 0);
+  send_key(p, ref out, esc() + "[F");
+  send_key(p, ref out, str(rune(127)));
+  let lines = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, lines[1] == "1 abcde",
+               "backspace screen: " + lines[1]);
+  send_key(p, ref out, esc() + "[3~");
+  lines = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, lines[1] == "1 abcdesecond",
+               "delete join: " + lines[1]);
+  check_failed(ref ok, lines[2] == "",
+               "delete clears old second row: " + lines[2]);
+  send_key(p, ref out, esc() + "[H");
+  send_key(p, ref out, esc() + "[C");
+  send_key(p, ref out, esc() + "[C");
+  send_key(p, ref out, esc() + "[3~");
+  send_key(p, ref out, str(rune(127)));
+  send_key(p, ref out, "XY");
+  send_key(p, ref out, ctrl(13));
+  send_key(p, ref out, "e");
+  lines = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, lines[1] == "1 aXY", "after split row 1: " + lines[1]);
+  check_failed(ref ok, lines[2] == "2 edesecond",
+               "after split row 2: " + lines[2]);
+  send_key(p, ref out, esc() + "[A");
+  send_key(p, ref out, esc() + "[H");
+  send_key(p, ref out, esc() + "[C");
+  send_key(p, ref out, esc() + "[1;2C");
+  send_key(p, ref out, esc() + "[1;2C");
+  send_key(p, ref out, ctrl(3));
+  send_key(p, ref out, esc() + "[F");
+  send_key(p, ref out, ctrl(22));
+  lines = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, lines[1] == "1 aXYXY", "paste row 1: " + lines[1]);
+  send_key(p, ref out, esc() + "[1;2D");
+  send_key(p, ref out, esc() + "[1;2D");
+  send_key(p, ref out, "Z");
+  lines = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, lines[1] == "1 aXYZ",
+               "selection replace: " + lines[1]);
+  send_key(p, ref out, ctrl(7));
+  lines = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, lines_has(lines, "HELP"), "help overlay visible");
+  send_key(p, ref out, ctrl(7));
+  lines = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, !lines_has(lines, "HELP"), "help overlay closes");
+  pty_send(p, ctrl(19));
+  pty_send(p, ctrl(24));
+  pty_drain(p, ref out, 400);
+  let status = pty_wait(p);
+  pty_close(p);
+  check_failed(ref ok, wifexited(status) && wexitstatus(status) == 0,
+               "clean exit");
+  let saved = read_file(path);
+  check_failed(ref ok, saved == "aXYZ\nedesecond\n",
+               "saved file: " + saved);
+  tk_rm_rf(root);
+  return ok;
+}
+
+fn send_key(p: PtyProc, ref out: Buf, text: string) {
+  pty_send(p, text);
+  pty_drain(p, ref out, 150);
+}
+
+fn abort_case(binary: string, flag: string, require_clean: bool) -> bool {
+  // Fatal signal path is caught through signalfd/EVFILT_SIGNAL and restored.
+  let spawn_args = List[string]();
+  push(ref spawn_args, binary);
+  push(ref spawn_args, flag);
+  let p = pty_spawn(binary, ref spawn_args, 12, 60);
+  let out = Buf();
+  pty_drain(p, ref out, 2000);
+  let status = pty_wait_loop(p, 20);
+  pty_close(p);
+  let out_text = str(bytes(out));
+  let ok = true;
+  if require_clean {
+    if !wifexited(status) || wexitstatus(status) != 0 {
+      print("FAIL: " + flag +
+            " did not produce a clean exit: " + str(status));
+      ok = false;
+    }
+  } else {
+    if wifexited(status) && wexitstatus(status) == 0 {
+      // accepted
+    } else if !wifsignaled(status) {
+      print("FAIL: " + flag +
+            " unexpected exit status: " + str(status));
+      ok = false;
+    }
+  }
+  if !text_contains(out_text, esc() + "[?1049h") ||
+     !text_contains(out_text, esc() + "[?1049l") {
+    print("FAIL: alt screen was not restored after " + flag);
+    ok = false;
+  }
+  if !text_contains(out_text, esc() + "[?25l") ||
+     !text_contains(out_text, esc() + "[?25h") {
+    print("FAIL: cursor was not restored after " + flag);
+    ok = false;
+  }
+  return ok;
+}
+
+fn sigterm_case(binary: string) -> bool {
+  // SIGTERM must be observed through signalfd and restore the terminal.
+  let root = tk_temp_dir("nib-sig-");
+  let path = root + "/data.txt";
+  tk_write(path, "keep\n");
+  let spawn_args = List[string]();
+  push(ref spawn_args, binary);
+  push(ref spawn_args, path);
+  let p = pty_spawn(binary, ref spawn_args, 12, 60);
+  let out = Buf();
+  pty_drain(p, ref out, 800);
+  psys_kill(p.pid, SIGTERM);
+  pty_drain(p, ref out, 1200);
+  let status = pty_wait_loop(p, 20);
+  pty_close(p);
+  let out_text = str(bytes(out));
+  let ok = true;
+  if !wifexited(status) || wexitstatus(status) != 0 {
+    print("FAIL: SIGTERM did not produce a clean exit: " + str(status));
+    ok = false;
+  }
+  if !text_contains(out_text, esc() + "[?1049h") ||
+     !text_contains(out_text, esc() + "[?1049l") {
+    print("FAIL: alt screen was not restored after SIGTERM");
+    ok = false;
+  }
+  if !text_contains(out_text, esc() + "[?25l") ||
+     !text_contains(out_text, esc() + "[?25h") {
+    print("FAIL: cursor was not restored after SIGTERM");
+    ok = false;
+  }
+  if read_file(path) != "keep\n" {
+    print("FAIL: file changed during SIGTERM");
+    ok = false;
+  }
+  tk_rm_rf(root);
+  return ok;
+}
+
+fn sidebar_case(binary: string) -> bool {
+  // Ctrl-T sidebar: expand a folder, open a nested file, hide and quit.
+  let root = tk_temp_dir("nib-tree-");
+  let ignored_sub = fs_mkdir(root + "/sub");
+  tk_write(root + "/a.txt", "A");
+  tk_write(root + "/b.txt", "B");
+  tk_write(root + "/sub/c.txt", "C");
+  let path = root + "/a.txt";
+  let rows = 12;
+  let cols = 60;
+  let spawn_args = List[string]();
+  push(ref spawn_args, binary);
+  push(ref spawn_args, path);
+  let p = pty_spawn(binary, ref spawn_args, rows, cols);
+  let out = Buf();
+  pty_drain(p, ref out, 1000);
+  let ok = true;
+
+  send_key(p, ref out, ctrl(20));
+  let screen = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, lines_has(screen, "Explorer"),
+               "sidebar status missing");
+  check_failed(ref ok, lines_has(screen, "> sub"), "tree root missing");
+  send_key(p, ref out, esc() + "[A");
+  send_key(p, ref out, esc() + "[C");
+  screen = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, lines_has(screen, "v sub"),
+               "expanded folder marker missing");
+  send_key(p, ref out, esc() + "[B");
+  screen = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, lines_has(screen, "c.txt"),
+               "nested file row missing");
+  send_key(p, ref out, ctrl(13));
+  screen = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, lines_has(screen, "1 C"),
+               "opened file not rendered");
+  check_failed(ref ok, text_contains(read_file(root + "/sub/c.txt"), "C"),
+               "tree file changed");
+  send_key(p, ref out, ctrl(20));
+  screen = screen_lines(bytes(out), rows, cols);
+  check_failed(ref ok, screen[1] == "1 C",
+               "editor did not take full width: " + screen[1]);
+  pty_send(p, ctrl(24));
+  pty_drain(p, ref out, 600);
+  let status = pty_wait(p);
+  pty_close(p);
+  check_failed(ref ok, !wifsignaled(status),
+               "sidebar run killed by signal");
+  check_failed(ref ok,
+               text_contains(str(bytes(out)), esc() + "[?1049l"),
+               "sidebar run did not restore terminal");
+  tk_rm_rf(root);
+  return ok;
+}

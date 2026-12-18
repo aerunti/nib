@@ -1,3 +1,7 @@
 // guard.sd — target-import fallback: no supervisor on this target.
 pub fn guard_prepare() {
 }
+
+pub fn guard_crash() {
+  unsafe { let ignored = peek8(0); }
+}

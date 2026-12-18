@@ -7,6 +7,7 @@ extern fn system(cmd: ptr u8) -> int from "ucrtbase.dll";
 extern fn GetModuleFileNameA(module: int, buffer: ptr u8, size: int) -> int
     from "kernel32.dll";
 extern fn ExitProcess(code: int) from "kernel32.dll";
+extern fn RaiseException(code: int, flags: int, nargs: int, args: ptr u8) -> int from "kernel32.dll";
 
 fn guard_get_u32(b: bytes, off: int) -> int {
   return b[off] + b[off + 1] * 256 + b[off + 2] * 65536 + b[off + 3] * 16777216;
@@ -62,13 +63,13 @@ pub fn guard_prepare() {
     exe_path = exe_path + str(rune(int(exe[ei])));
     ei = ei + 1;
   }
-  let cmd = guard_quote(exe_path);
+  let cmd = "\"" + guard_quote(exe_path);
   let ai = 0;
   while ai < len(argv) {
     cmd = cmd + " " + guard_quote(get(ref argv, ai));
     ai = ai + 1;
   }
-  cmd = cmd + " --tui-worker";
+  cmd = cmd + " --tui-worker\"";
   let cmd_buf = buffer(len(cmd) + 1);
   let ci = 0;
   while ci < len(cmd) {
@@ -102,4 +103,11 @@ pub fn guard_prepare() {
   let out_code = exit_code;
   if exit_code < 0 { out_code = 1; }
   unsafe { ExitProcess(out_code); }
+}
+
+pub fn guard_crash() {
+  let args = buffer(4);
+  unsafe {
+    let ignored = RaiseException(-1073741819, 0, 0, bytes_ptr(args));
+  }
 }

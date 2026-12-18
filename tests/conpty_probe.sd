@@ -1,0 +1,227 @@
+#!/usr/bin/env seed
+// conpty_probe.sd — Windows ConPTY probe for nib.
+//
+// Usage: conpty_probe.sd <binary.exe>
+// Build conpty_shim.dll next to the probe executable first:
+//   gcc -shared -O2 -o build/conpty_shim.dll tests/conpty_shim.c
+// Spawns the editor through a real pseudo console, drains the output and
+// terminates it.
+
+import "std.os";
+import "../../../seed-libs/text/src/text.sd";
+import "../../../seed-libs/fs/src/fs.sd";
+
+extern fn CreatePipe(read_pipe: ptr u8, write_pipe: ptr u8, attrs: ptr u8,
+                     size: int) -> int from "kernel32.dll";
+extern fn InitializeProcThreadAttributeList(attrs: ptr u8, count: int,
+                                            flags: int, size: ptr u8) -> int
+  from "kernel32.dll";
+extern fn ReadFile(handle: int, data: ptr u8, count: int, read: ptr u8,
+                   overlapped: ptr u8) -> int from "kernel32.dll";
+extern fn PeekNamedPipe(handle: int, buffer: ptr u8, size: int, read: ptr u8,
+                        available: ptr u8, left: ptr u8) -> int
+  from "kernel32.dll";
+extern fn GetStdHandle(which: int) -> int from "kernel32.dll";
+extern fn SetStdHandle(which: int, handle: int) -> int from "kernel32.dll";
+extern fn TerminateProcess(process: int, code: int) -> int
+  from "kernel32.dll";
+extern fn CloseHandle(handle: int) -> int from "kernel32.dll";
+extern fn GetLastError() -> int from "kernel32.dll";
+extern fn nib_conpty_create(cols: int, rows: int, in_handle: int,
+                            out_handle: int, pseudo_out: ptr u8) -> int
+  from "conpty_shim.dll";
+extern fn nib_conpty_pseudo_attr(attrs: ptr u8, pseudo: int) -> int
+  from "conpty_shim.dll";
+extern fn nib_conpty_spawn(cmd: ptr u8, startup: ptr u8, pi: ptr u8,
+                           inherit: int) -> int from "conpty_shim.dll";
+
+const STD_INPUT_HANDLE = 0 - 10;
+const STD_OUTPUT_HANDLE = 0 - 11;
+const STD_ERROR_HANDLE = 0 - 12;
+const STARTUPINFOEX_BYTES = 112;
+const PROCESS_INFORMATION_BYTES = 24;
+
+fn null_ptr() -> ptr u8 {
+  unsafe {
+    let z: u8 = 0;
+    let p: ptr u8 = &z;
+    p = 0;
+    return p;
+  }
+}
+
+fn put_u32(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+  b[off + 2] = u8((v >> 16) & 255);
+  b[off + 3] = u8((v >> 24) & 255);
+}
+
+fn put_u64(ref b: bytes, off: int, v: int) {
+  let i = 0;
+  while i < 8 {
+    b[off + i] = u8((v >> (i * 8)) & 255);
+    i = i + 1;
+  }
+}
+
+fn get_u32(b: bytes, off: int) -> int {
+  return int(b[off]) + int(b[off + 1]) * 256 +
+         int(b[off + 2]) * 65536 + int(b[off + 3]) * 16777216;
+}
+
+fn get_u64(b: bytes, off: int) -> int {
+  let v = 0;
+  let i = 7;
+  while i >= 0 {
+    v = v * 256 + int(b[off + i]);
+    i = i - 1;
+  }
+  return v;
+}
+
+fn cstr(s: string) -> bytes {
+  let b = buffer(len(s) + 1);
+  let i = 0;
+  while i < len(s) {
+    b[i] = byte_at(s, i);
+    i = i + 1;
+  }
+  b[len(s)] = 0;
+  return b;
+}
+
+fn drain_pipe(handle: int, ref out: Buf, ms: int) {
+  let deadline = clock_monotonic_ms() + ms;
+  while clock_monotonic_ms() < deadline {
+    let avail = buffer(4);
+    let ok = 0;
+    unsafe {
+      ok = PeekNamedPipe(handle, null_ptr(), 0, null_ptr(),
+                         bytes_ptr(avail), null_ptr());
+    }
+    let available = get_u32(avail, 0);
+    if ok == 0 || available == 0 {
+      sleep_ms(50);
+      continue;
+    }
+    let chunk = buffer(available);
+    let read = buffer(4);
+    let ok2 = 0;
+    unsafe {
+      ok2 = ReadFile(handle, bytes_ptr(chunk), available,
+                     bytes_ptr(read), null_ptr());
+    }
+    let got = get_u32(read, 0);
+    if ok2 == 0 || got == 0 { return; }
+    let k = 0;
+    while k < got {
+      append_u8(ref out, chunk[k]);
+      k = k + 1;
+    }
+  }
+}
+
+fn main() {
+  let argv = args();
+  if len(argv) < 1 {
+    die("usage: conpty_probe.sd <binary.exe>");
+  }
+  let binary = argv[0];
+  if len(binary) > 0 &&
+     !(byte_at(binary, 0) == 47 || byte_at(binary, 0) == 92) &&
+     !(len(binary) >= 2 && byte_at(binary, 1) == 58) {
+    binary = fs_join(cwd(), binary);
+  }
+  let in_read_buf = buffer(8);
+  let in_write_buf = buffer(8);
+  let out_read_buf = buffer(8);
+  let out_write_buf = buffer(8);
+  let ok = 0;
+  unsafe {
+    ok = CreatePipe(bytes_ptr(in_read_buf), bytes_ptr(in_write_buf),
+                    null_ptr(), 0);
+    if ok == 0 { die("input pipe failed: " + str(GetLastError())); }
+    ok = CreatePipe(bytes_ptr(out_read_buf), bytes_ptr(out_write_buf),
+                    null_ptr(), 0);
+    if ok == 0 { die("output pipe failed: " + str(GetLastError())); }
+  }
+  let in_read = get_u64(in_read_buf, 0);
+  let in_write = get_u64(in_write_buf, 0);
+  let out_read = get_u64(out_read_buf, 0);
+  let out_write = get_u64(out_write_buf, 0);
+  let pseudo_buf = buffer(8);
+  let hr = 0;
+  unsafe {
+    hr = nib_conpty_create(60, 12, in_read, out_write,
+                           bytes_ptr(pseudo_buf));
+  }
+  if (hr & 2147483648) != 0 {
+    die("CreatePseudoConsole failed: HRESULT=" + str(hr));
+  }
+  let pseudo = get_u64(pseudo_buf, 0);
+  let attr_size = buffer(8);
+  unsafe {
+    let ignored = InitializeProcThreadAttributeList(null_ptr(), 1, 0,
+                                                    bytes_ptr(attr_size));
+  }
+  let attrs = buffer(get_u64(attr_size, 0));
+  let attr_ok = 0;
+  unsafe {
+    attr_ok = InitializeProcThreadAttributeList(bytes_ptr(attrs), 1, 0,
+                                                bytes_ptr(attr_size));
+  }
+  if attr_ok == 0 { die("InitializeProcThreadAttributeList failed"); }
+  let attr_err = 0;
+  unsafe { attr_err = nib_conpty_pseudo_attr(bytes_ptr(attrs), pseudo); }
+  if attr_err != 0 {
+    die("UpdateProcThreadAttribute failed: " + str(attr_err));
+  }
+  let startup = buffer(STARTUPINFOEX_BYTES);
+  put_u32(ref startup, 0, STARTUPINFOEX_BYTES);
+  let attrs_addr = 0;
+  unsafe { attrs_addr = bytes_ptr(attrs); }
+  put_u64(ref startup, 104, attrs_addr);
+  let pi = buffer(PROCESS_INFORMATION_BYTES);
+  let cmd = cstr("\"" + binary + "\"");
+  let old_in = 0;
+  let old_out = 0;
+  let old_err = 0;
+  let spawn_err = 0;
+  unsafe {
+    old_in = GetStdHandle(STD_INPUT_HANDLE);
+    old_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    old_err = GetStdHandle(STD_ERROR_HANDLE);
+    let i1 = SetStdHandle(STD_INPUT_HANDLE, 0);
+    let i2 = SetStdHandle(STD_OUTPUT_HANDLE, 0);
+    let i3 = SetStdHandle(STD_ERROR_HANDLE, 0);
+    spawn_err = nib_conpty_spawn(bytes_ptr(cmd), bytes_ptr(startup),
+                                 bytes_ptr(pi), 0);
+    let r1 = SetStdHandle(STD_INPUT_HANDLE, old_in);
+    let r2 = SetStdHandle(STD_OUTPUT_HANDLE, old_out);
+    let r3 = SetStdHandle(STD_ERROR_HANDLE, old_err);
+  }
+  if spawn_err != 0 {
+    die("CreateProcessW failed: " + str(spawn_err));
+  }
+  let process = get_u64(pi, 0);
+  let thread = get_u64(pi, 8);
+  let out = Buf();
+  drain_pipe(out_read, ref out, 2000);
+  let text = str(bytes(out));
+  let cut = len(text);
+  if cut > 500 { cut = 500; }
+  print("OUT " + text[0..cut]);
+  unsafe {
+    let terminated = TerminateProcess(process, 0);
+  }
+  unsafe {
+    let ignored = CloseHandle(pseudo);
+    ignored = CloseHandle(thread);
+    ignored = CloseHandle(process);
+    ignored = CloseHandle(in_read);
+    ignored = CloseHandle(in_write);
+    ignored = CloseHandle(out_read);
+    ignored = CloseHandle(out_write);
+  }
+}
