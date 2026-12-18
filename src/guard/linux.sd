@@ -1,0 +1,3 @@
+// Linux relies on the signalfd PTY mask for fatal signals; no supervisor.
+pub fn guard_prepare() {
+}

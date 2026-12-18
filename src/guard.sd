@@ -1,0 +1,3 @@
+// guard.sd — target-import fallback: no supervisor on this target.
+pub fn guard_prepare() {
+}

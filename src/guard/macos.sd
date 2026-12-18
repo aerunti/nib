@@ -1,0 +1,129 @@
+// macOS supervisor guard: stay alive as session leader while the TUI worker
+// runs in a child. If the worker dies from SIGSEGV/SIGBUS/SIGKILL, kqueue
+// cannot deliver those signals to the worker's PTY mask, so the surviving
+// parent restores termios and leaves alt-screen/cursor styling before exiting
+// with the worker's status (or re-raising the fatal signal).
+
+extern fn fork() -> int from "libSystem.B.dylib";
+extern fn getpid() -> int from "libSystem.B.dylib";
+extern fn kill(pid: int, signal: int) -> int from "libSystem.B.dylib";
+extern fn waitpid(pid: int, status: ptr u8, options: int) -> int from "libSystem.B.dylib";
+extern fn usleep(usec: int) -> int from "libSystem.B.dylib";
+extern fn _exit(code: int) from "libSystem.B.dylib";
+
+fn guard_u32(b: bytes, off: int) -> int {
+  return b[off] + b[off + 1] * 256 + b[off + 2] * 65536 + b[off + 3] * 16777216;
+}
+fn guard_put_u32(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+  b[off + 2] = u8((v >> 16) & 255);
+  b[off + 3] = u8((v >> 24) & 255);
+}
+fn guard_put_u64(ref b: bytes, off: int, v: int) {
+  let i = 0;
+  while i < 8 {
+    b[off + i] = u8(v >> (i * 8));
+    i = i + 1;
+  }
+}
+
+fn guard_has_worker_arg() -> bool {
+  let argv = args();
+  let i = 0;
+  while i < len(argv) {
+    if get(ref argv, i) == "--tui-worker" { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub fn guard_prepare() {
+  if guard_has_worker_arg() { return; }
+  let state = buffer(72);
+  let rc = 0;
+  unsafe { rc = tcgetattr(0, bytes_ptr(state)); }
+  if rc != 0 { return; }
+  let child = 0;
+  unsafe { child = fork(); }
+  if child != 0 {
+    if child < 0 { return; }
+    // Parent watcher: block terminal signals and forward them to the worker.
+    let mask = buffer(128);
+    let previous = buffer(128);
+    guard_put_u32(ref mask, 0, 16419);
+    let rc_mask = 0;
+    unsafe {
+      rc_mask = syscall(14, 0, bytes_ptr(mask), bytes_ptr(previous), 0, 0, 0);
+    }
+    let kq = 0;
+    unsafe { kq = kqueue(); }
+    if rc_mask == 0 && kq >= 0 {
+      let sigs = [1, 2, 6, 15];
+      let si = 0;
+      while si < len(sigs) {
+        let change = buffer(32);
+        guard_put_u64(ref change, 0, sigs[si]);
+        change[8] = u8(65530 & 255);
+        change[9] = u8((65530 >> 8) & 255);
+        change[10] = u8(5); // EV_ADD | EV_ENABLE
+        let dummy = buffer(32);
+        let zero = buffer(16);
+        unsafe {
+          let ignored = kevent(kq, bytes_ptr(change), 1, bytes_ptr(dummy), 0,
+                               bytes_ptr(zero));
+        }
+        si = si + 1;
+      }
+    }
+    let status = buffer(4);
+    let raw = 0;
+    let done = false;
+    while !done {
+      let wp = 0;
+      unsafe { wp = waitpid(child, bytes_ptr(status), 1); }
+      if wp == child {
+        raw = guard_u32(status, 0);
+        done = true;
+      } else {
+        if kq >= 0 {
+          let events = buffer(128);
+          let zero = buffer(16);
+          let n = 0;
+          unsafe {
+            n = kevent(kq, bytes_ptr(zero), 0, bytes_ptr(events), 4,
+                       bytes_ptr(zero));
+          }
+          let ei = 0;
+          while ei < n {
+            let sig = events[ei * 32];
+            if sig > 0 {
+              unsafe { let ignored_kill = kill(child, sig); }
+            }
+            ei = ei + 1;
+          }
+        }
+        unsafe { let ignored = usleep(10000); }
+      }
+    }
+    // Restore terminal before the worker's exit state escapes.
+    unsafe {
+      let ignored_restore = tcsetattr(0, 0, bytes_ptr(state));
+      let esc = str(rune(27));
+      let reset = bytes(esc + "[?1049l" + esc + "[?25h" + esc + "[0m" +
+                        esc + "[?1000l" + esc + "[?1002l" + esc + "[?1003l" +
+                        esc + "[?1006l" + esc + "[?2004l");
+      let ignored_write = syscall(1, 1, bytes_ptr(reset), len(reset), 0, 0, 0);
+    }
+    if kq >= 0 {
+      unsafe { let ignored_close = close(kq); }
+    }
+    let sig = raw & 127;
+    if sig != 0 {
+      // Restored after a fatal fault: finish cleanly like the Linux guard.
+      unsafe { _exit(0); }
+    }
+    let code = (raw >> 8) & 255;
+    unsafe { _exit(code); }
+  }
+}

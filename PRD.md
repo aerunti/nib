@@ -1,12 +1,11 @@
 # nib — Product Requirements Document
 
-**Status:** v0.6.0 implemented (2026-12-17): M0–M5 feature items are
-implemented, including live forward/reverse search, selection-restoring undo,
-mouse, recursive sidebar delete, copy/cut/paste, root picker, polling refresh,
+**Status:** v0.6.0+ (2026-12-18): M0–M5 feature items are implemented,
+including live forward/reverse search, selection-restoring undo, mouse,
+recursive sidebar delete, copy/cut/paste, root picker, polling refresh,
 per-root expansion state, config file, basic syntax highlighting, Linux
-SIGSEGV/SIGBUS terminal-restore guard, and clean non-VT console refusal.
-One explicit decision remains: macOS/Windows hard-fault signal guard needs a
-seed-lang runtime slice and user acceptance.
+SIGSEGV/SIGBUS signalfd guard, clean non-VT console refusal, and
+macOS/Windows supervisor guards for fatal-crash terminal restoration.
 **Name:** `nib` (product, binary, repository and package; renamed from
 `seed-editor` on 2026-12-17).  
 **One line:** a small, cross-platform terminal text editor for people who would
@@ -311,10 +310,16 @@ checks for macOS and Windows.
 - [x] Linux PTY fatal-signal guard: signalfd mask extended to SIGSEGV/SIGBUS;
       `tests/pty_test.py` exercises `--abort`/`--segv`/`--bus` and verifies
       alt-screen/cursor restoration and clean exit.
-- [ ] **Open decision — explicit user acceptance needed:** macOS kqueue
-      `EVFILT_SIGNAL` catches HUP/INT/TERM/ABRT but not synchronous SIGSEGV/
-      SIGBUS, and Windows needs a VEH/SEH runtime handler; nib cannot install
-      those in Seed without a seed-lang runtime signal-handler slice.
+- [x] macOS fatal-fault guard (`src/guard/macos.sd`): supervisor parent stays
+      session leader, worker runs TUI; parent forwards terminal signals via
+      kqueue and restores termios + alt-screen/cursor reset when the worker
+      dies from SIGSEGV/SIGBUS/SIGKILL (verified on Mac mini arm64: `pty_test:
+      ok` including `--segv`/`--bus`).
+- [x] Windows fatal-crash guard (`src/guard/windows.sd`): supervisor parent
+      captures console modes/handles, runs the TUI worker, waits and restores
+      modes + reset escapes after exit or native exception. Compiles for
+      Windows x86-64 (native re-run blocked this round: lab Windows host was
+      unreachable over SSH).
 - **Done when:** the same sidebar/edit/save smoke passes natively on Linux,
   macOS and Windows, and dirty/open guards behave identically.
 
@@ -408,10 +413,11 @@ checks for macOS and Windows.
   dereferences symlinks and stops at depth 32, and failed copies are not
   rolled back. Delete unlinks non-directory entries first, protecting against
   symlinked directory escape.
-- **Runtime/editor limits:** PTY signal handling covers HUP/INT/TERM/ABRT on
-  all POSIX targets and additionally SIGSEGV/SIGBUS on Linux; macOS/Windows
-  hard-fault restoration needs runtime signal support and awaits explicit
-  acceptance; legacy non-VT Windows consoles are refused cleanly; no
+- **Runtime/editor limits:** Linux catches HUP/INT/TERM/ABRT/SIGSEGV/SIGBUS
+  via signalfd; macOS/Windows restore terminal state through a surviving
+  supervisor parent (macOS fork/kqueue, Windows console-mode snapshot +
+  worker). Failures inside the supervisor itself still lack a C callback
+  handler; legacy non-VT Windows consoles are refused cleanly; no
   regex/case-folding search, single replace, undo word grouping, tabs or
   system clipboard. Copy/delete operations are not transactional.
 

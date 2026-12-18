@@ -1,0 +1,105 @@
+// Windows supervisor guard: keep the original console handles/modes in a
+// parent process, run the TUI in a child (same exe, --tui-worker), and restore
+// the console modes plus alt-screen/cursor reset if the child crashes (access
+// violation, stack overflow) or exits.
+
+extern fn system(cmd: ptr u8) -> int from "ucrtbase.dll";
+extern fn GetModuleFileNameA(module: int, buffer: ptr u8, size: int) -> int
+    from "kernel32.dll";
+extern fn ExitProcess(code: int) from "kernel32.dll";
+
+fn guard_get_u32(b: bytes, off: int) -> int {
+  return b[off] + b[off + 1] * 256 + b[off + 2] * 65536 + b[off + 3] * 16777216;
+}
+fn guard_put_u32(ref b: bytes, off: int, v: int) {
+  b[off] = u8(v & 255);
+  b[off + 1] = u8((v >> 8) & 255);
+  b[off + 2] = u8((v >> 16) & 255);
+  b[off + 3] = u8((v >> 24) & 255);
+}
+fn guard_quote(arg: string) -> string {
+  let out = "\"";
+  let i = 0;
+  while i < len(arg) {
+    let b = byte_at(arg, i);
+    if b == 34 { out = out + "\""; }
+    else { out = out + str(rune(int(b))); }
+    i = i + 1;
+  }
+  return out + "\"";
+}
+
+pub fn guard_prepare() {
+  let argv = args();
+  let i = 0;
+  while i < len(argv) {
+    let a = get(ref argv, i);
+    if a == "--tui-worker" { return; }
+    if a == "--help" || a == "-h" || a == "--version" { return; }
+    i = i + 1;
+  }
+  let input = 0;
+  let output = 0;
+  unsafe {
+    input = GetStdHandle(0 - 10);
+    output = GetStdHandle(0 - 11);
+  }
+  let in_state = buffer(4);
+  let out_state = buffer(4);
+  let in_ok = 0;
+  let out_ok = 0;
+  unsafe {
+    in_ok = GetConsoleMode(input, bytes_ptr(in_state));
+    out_ok = GetConsoleMode(output, bytes_ptr(out_state));
+  }
+  let exe = buffer(1024);
+  let n = 0;
+  unsafe { n = GetModuleFileNameA(0, bytes_ptr(exe), 1024); }
+  if n <= 0 || n >= 1024 { return; }
+  let exe_path = "";
+  let ei = 0;
+  while ei < n {
+    exe_path = exe_path + str(rune(int(exe[ei])));
+    ei = ei + 1;
+  }
+  let cmd = guard_quote(exe_path);
+  let ai = 0;
+  while ai < len(argv) {
+    cmd = cmd + " " + guard_quote(get(ref argv, ai));
+    ai = ai + 1;
+  }
+  cmd = cmd + " --tui-worker";
+  let cmd_buf = buffer(len(cmd) + 1);
+  let ci = 0;
+  while ci < len(cmd) {
+    cmd_buf[ci] = u8(byte_at(cmd, ci));
+    ci = ci + 1;
+  }
+  cmd_buf[len(cmd)] = 0;
+  let exit_code = 0;
+  unsafe { exit_code = system(bytes_ptr(cmd_buf)); }
+  if in_ok != 0 {
+    unsafe { let ignored = SetConsoleMode(input, guard_get_u32(in_state, 0)); }
+  }
+  if out_ok != 0 {
+    unsafe { let ignored = SetConsoleMode(output, guard_get_u32(out_state, 0)); }
+  }
+  let esc = str(rune(27));
+  let reset = esc + "[?1049l" + esc + "[?25h" + esc + "[0m" +
+              esc + "[?1000l" + esc + "[?1002l" + esc + "[?1003l" +
+              esc + "[?1006l" + esc + "[?2004l";
+  let reset_buf = buffer(len(reset));
+  let ri = 0;
+  while ri < len(reset) {
+    reset_buf[ri] = u8(byte_at(reset, ri));
+    ri = ri + 1;
+  }
+  let written = buffer(4);
+  unsafe {
+    let ignored_write = WriteFile(output, bytes_ptr(reset_buf), len(reset_buf),
+                                  bytes_ptr(written), 0);
+  }
+  let out_code = exit_code;
+  if exit_code < 0 { out_code = 1; }
+  unsafe { ExitProcess(out_code); }
+}

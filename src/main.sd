@@ -2,6 +2,7 @@
 // Linux, macOS and Windows use the same source; the pty backend is selected
 // by the compiler's target-import override.
 
+import "guard.sd";
 import "editor.sd";
 import "../../../seed-libs/tui_core/src/tui_core.sd";
 import "../../../seed-libs/fs/src/fs.sd";
@@ -45,6 +46,7 @@ fn nib_usage() {
 }
 
 fn main() {
+  guard_prepare();
   let argv = args();
   let do_abort = false;
   let crash_sig = 0;
@@ -57,6 +59,7 @@ fn main() {
     if a == "--abort" { do_abort = true; }
     else if a == "--segv" { crash_sig = 11; }
     else if a == "--bus" { crash_sig = 7; }
+    else if a == "--tui-worker" { }
     else if a == "--help" || a == "-h" { do_help = true; }
     else if a == "--version" { do_version = true; }
     else if len(path) == 0 { path = a; }

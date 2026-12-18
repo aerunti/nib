@@ -162,14 +162,17 @@ the header shows `nib 0.6` and, when open, the sidebar root path.
 - One column per Unicode scalar; CJK/emoji widths are not modeled yet.
 - Terminal restore is explicit on normal exit, handled I/O errors and caught
   signals. Linux PTY blocks/catches SIGHUP/SIGINT/SIGTERM/SIGABRT plus
-  SIGSEGV/SIGBUS via `signalfd` (restores the terminal and exits cleanly).
-  macOS catches HUP/INT/TERM/ABRT via kqueue; hardware faults (SIGSEGV/SIGBUS)
-  on macOS and native crash handling on Windows need a runtime-level guard
-  that kqueue/Console API cannot provide — pending explicit acceptance or a
-  seed-lang runtime signal-handler slice. Windows legacy consoles without
-  VT/ConPTY are rejected before raw mode (`pty_backend_open` restores modes
-  and returns an error; the editor reports `terminal required`), so ANSI bytes
-  are not written into non-VT consoles.
+  SIGSEGV/SIGBUS via `signalfd` (restores terminal and exits cleanly). macOS
+  runs a supervisor parent (`src/guard/macos.sd`): the worker does the TUI,
+  the parent stays session leader, forwards terminal signals through kqueue,
+  and restores termios plus alt-screen/cursor reset if the worker dies from
+  any signal including SIGSEGV/SIGBUS/SIGKILL (exits cleanly like Linux).
+  Windows runs a supervisor parent (`src/guard/windows.sd`) that captures
+  console handles/modes, runs the TUI worker, waits for it, restores
+  `SetConsoleMode` and writes the reset sequence even after a native crash.
+  Windows legacy consoles without VT/ConPTY are rejected before raw mode
+  (`pty_backend_open` restores modes and returns an error; the editor reports
+  `terminal required`), so ANSI bytes are not written into non-VT consoles.
 - Copy/delete failures are reported by status message; partial copies are not
   rolled back.
 - `tests/pty_test.py` (Linux/macOS) and `tests/conpty_test.py` (Windows) cover
