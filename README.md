@@ -196,6 +196,6 @@ the header shows `nib 0.6` and, when open, the sidebar root path.
   binary detection, prompts, search/replace, sidebar model, file operations,
   copy/cut/paste, root picker, config/state, mouse, syntax frame and undo/redo;
   `tests/install_test.sd` covers the pure-Seed installer offline.
-- Native validation (2026-12-18): Linux local PTY, Mac mini arm64
-  `pty_test` (including `--segv`/`--bus`), Windows x86-64 `conpty_test`
-  (including `--crash`) and pure-Seed installer execution pass.
+- Native validation (2026-12-18): Linux local PTY, Mac mini arm64 and MacBook
+  x86-64 `pty_test` (including `--segv`/`--bus`), Windows x86-64
+  `conpty_test` (including `--crash`) and pure-Seed installer execution pass.

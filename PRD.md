@@ -313,8 +313,8 @@ checks for macOS and Windows.
 - [x] macOS fatal-fault guard (`src/guard/macos.sd`): supervisor parent stays
       session leader, worker runs TUI; parent forwards terminal signals via
       kqueue and restores termios + alt-screen/cursor reset when the worker
-      dies from SIGSEGV/SIGBUS/SIGKILL (verified on Mac mini arm64: `pty_test:
-      ok` including `--segv`/`--bus`).
+      dies from SIGSEGV/SIGBUS/SIGKILL (verified on Mac mini arm64 and
+      MacBook x86-64: `pty_test: ok` including `--segv`/`--bus`).
 - [x] Windows fatal-crash guard (`src/guard/windows.sd`): supervisor parent
       captures console modes/handles, runs the TUI worker, waits and restores
       modes + reset escapes after exit or native exception. Verified natively
